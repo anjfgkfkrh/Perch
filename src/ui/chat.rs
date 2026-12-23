@@ -24,7 +24,7 @@ use crate::{
     engine::{Cmd, Event},
     markdown::LinkMark,
     parse::{Input, parse_input},
-    render::{AiBlock, render_ai, render_message_links},
+    render::{AiBlock, render_ai, render_message_links, user_anchor},
     room::{Message, MessageKind, Participant, Room, ToolKind, ToolLine},
     settings::{Settings, Style, Tools},
     store::{SharedRoomFiles, Store},
@@ -124,6 +124,7 @@ impl LiveBlock {
             AiBlock {
                 from: self.from,
                 name,
+                forward_to: &[],
                 model,
                 body: if live { &self.text } else { "" },
                 traces: self
@@ -517,13 +518,10 @@ impl Chat {
                 screen::input_box_height(&self.input).min(screen::focus_height(area.height));
             let input_top = bottom.saturating_sub(1 + input_height);
             let available_rows = input_top.saturating_sub(area.y);
-            let progress = self.progress_rows();
-            let progress_rows = available_rows.min(progress.len() as u16);
-            let menu_capacity = (available_rows - progress_rows).min(8);
+            let menu_capacity = available_rows.min(8);
             let mut menu_rows = 0;
             if menu_capacity > 0 && area.width > 0 && !self.completion.dismissed {
-                let menu_area =
-                    |rows| Rect::new(area.x, input_top - progress_rows - rows, area.width, rows);
+                let menu_area = |rows| Rect::new(area.x, input_top - rows, area.width, rows);
                 self.completion.refresh(
                     &self.input,
                     &room.participants,
@@ -537,27 +535,17 @@ impl Chat {
                 self.completion
                     .draw(frame, menu_area(menu_rows), &self.theme);
             }
-            if progress_rows > 0 {
-                frame.render_widget(
-                    Paragraph::new(progress),
-                    Rect::new(area.x, input_top - progress_rows, area.width, progress_rows),
-                );
-            }
             screen::draw_footer(frame, area, self.input_status(&room, area.width));
             if input_height >= 3 {
                 let input_area = screen::draw_input_box(
                     frame,
                     Rect::new(area.x, input_top, area.width, input_height),
                     &self.theme,
+                    self.copy_notice_title(),
                 );
                 screen::draw_input(frame, input_area, "> ", &mut self.input);
             }
-            Rect::new(
-                area.x,
-                area.y,
-                area.width,
-                available_rows - progress_rows - menu_rows,
-            )
+            Rect::new(area.x, area.y, area.width, available_rows - menu_rows)
         })
     }
 
@@ -578,14 +566,13 @@ impl Chat {
         self.copy_notice = None;
     }
 
-    fn progress_rows(&self) -> Vec<Line<'static>> {
+    fn copy_notice_title(&self) -> Line<'static> {
         if self.card_open() || self.add_picker.is_some() {
-            return Vec::new();
+            return Line::default();
         }
         self.copy_notice
             .map(|(_, count)| Line::raw(format!("복사함 ({count}자)")))
-            .into_iter()
-            .collect()
+            .unwrap_or_default()
     }
 
     fn live_mut(&mut self, from: u32) -> Option<&mut LiveBlock> {
@@ -674,7 +661,7 @@ impl Chat {
                 }
             }
             Event::Message(no) => {
-                let (from, lines, links) = {
+                let (from, lines, links, anchor) = {
                     let room = self.room.lock().expect("room mutex poisoned");
                     let message = room
                         .messages
@@ -688,16 +675,17 @@ impl Chat {
                         self.settings.tools,
                         &self.theme,
                     );
+                    let anchor = user_anchor(&room, message);
                     let from = match message.kind {
                         MessageKind::Ai { from, .. } => Some(from),
                         _ => None,
                     };
-                    (from, lines, links)
+                    (from, lines, links, anchor)
                 };
                 if let Some(from) = from {
                     self.remove_live(from);
                 }
-                history.append(lines, links);
+                history.append_anchored(lines, links, anchor);
                 self.displayed_through = no;
             }
             Event::TurnEnd { from } => {
@@ -2245,8 +2233,8 @@ mod tests {
             assert!(!right.contains("a.txt") && !right.contains("Claude reply"));
             assert!(!rows.join("\n").contains("cleared by"));
             if style == Style::Box {
-                assert!(rows[middle - 2].starts_with('└'));
-                assert!(rows[rows.len() - 2].starts_with('└'));
+                assert!(rows[middle - 3].starts_with('└'));
+                assert!(rows[rows.len() - 3].starts_with('└'));
             }
         }
     }
@@ -2267,8 +2255,8 @@ mod tests {
         );
         chat.refresh_tail(&mut history, 80);
         let rows = shown(&history);
-        assert_eq!(rows[0], "  gpt · gpt-6");
-        assert_eq!(rows[4], "  claude · opus");
+        assert_eq!(rows[0], "▌ gpt · gpt-6");
+        assert_eq!(rows[5], "▌ claude · opus");
     }
 
     #[test]
@@ -2304,18 +2292,19 @@ mod tests {
 
         let rows = shown(&history);
         assert_eq!(
-            &rows[..5],
+            &rows[..6],
             [
-                "  #1 claude · opus",
-                "  ▸ Read(a.txt)  ⎿ 2줄",
-                "  실제 답변",
+                "▌ #1 claude · opus",
+                "▌ ▸ Read(a.txt)  ⎿ 2줄",
+                "▌ 실제 답변",
                 "",
-                "  gpt · gpt-6"
+                "",
+                "▌ gpt · gpt-6"
             ]
         );
         assert!(!rows.join("\n").contains("초안"));
         history.replace_tail(Vec::new(), Vec::new());
-        assert_eq!(shown(&history), &rows[..4]);
+        assert_eq!(shown(&history), &rows[..5]);
     }
 
     #[test]
@@ -2338,7 +2327,7 @@ mod tests {
         chat.refresh_tail(&mut history, 80);
         assert_eq!(
             shown(&history),
-            ["  claude · opus", "  ▸ Read(a.txt)  ⎿ 중단됨", ""]
+            ["▌ claude · opus", "▌ ▸ Read(a.txt)  ⎿ 중단됨", "", ""]
         );
         assert!(chat.room.lock().unwrap().messages.is_empty());
     }
@@ -2399,18 +2388,18 @@ mod tests {
     }
 
     #[test]
-    fn copy_notice_is_the_only_progress_row() {
+    fn copy_notice_shows_in_input_border_only_when_input_is_focused() {
         let mut chat = chat_with_requests();
         chat.busy.push(1);
         chat.copy_notice = Some((Instant::now(), 3));
-        assert!(chat.progress_rows().is_empty());
+        assert_eq!(chat.copy_notice_title().width(), 0);
         chat.requests.update(Vec::new());
-        assert_eq!(chat.progress_rows()[0].to_string(), "복사함 (3자)");
+        assert_eq!(chat.copy_notice_title().to_string(), "복사함 (3자)");
         chat.add_picker = Some(AddPicker::default());
-        assert!(chat.progress_rows().is_empty());
+        assert_eq!(chat.copy_notice_title().width(), 0);
         chat.add_picker = None;
         chat.expire_copy_notice();
-        assert!(chat.progress_rows().is_empty());
+        assert_eq!(chat.copy_notice_title().width(), 0);
     }
 
     #[test]
@@ -2566,7 +2555,7 @@ mod tests {
         };
         assert_eq!(
             live(&chat),
-            ["  gpt · gpt-6", "  답하는 중… (ESC 취소)", ""]
+            ["▌ gpt · gpt-6", "▌ 답하는 중… (ESC 취소)", "", ""]
         );
         let hidden = render_message(
             &room,
@@ -2591,9 +2580,9 @@ mod tests {
         assert_eq!(
             &live(&chat)[1..4],
             [
-                "  ▸ Read(a.txt)  ⎿ 2줄",
-                "  파일을 읽겠습니다.",
-                "  상태: 진행 중"
+                "▌ ▸ Read(a.txt)  ⎿ 2줄",
+                "▌ 파일을 읽겠습니다.",
+                "▌ 상태: 진행 중"
             ]
         );
         assert!(!live(&chat).iter().any(|row| row.contains("검토 중")));
@@ -2605,9 +2594,9 @@ mod tests {
             chat.settings.tools,
             &chat.theme,
         );
-        assert_eq!(shown[1].to_string(), "  ▸ Read(a.txt)  ⎿ 2줄");
-        assert_eq!(shown[2].to_string(), "  파일을 읽겠습니다.");
-        assert_eq!(shown[3].to_string(), "  상태: 진행 중");
+        assert_eq!(shown[1].to_string(), "▌ ▸ Read(a.txt)  ⎿ 2줄");
+        assert_eq!(shown[2].to_string(), "▌ 파일을 읽겠습니다.");
+        assert_eq!(shown[3].to_string(), "▌ 상태: 진행 중");
         assert_eq!(shown[0], hidden[0]);
         assert_eq!(&shown[4..], &hidden[1..]);
         chat.save_tools(Tools::All).unwrap();
@@ -2620,8 +2609,8 @@ mod tests {
             chat.settings.tools,
             &chat.theme,
         );
-        assert_eq!(shown[4].to_string(), "  생각: 검토 중");
-        assert_eq!(live(&chat)[4], "  생각: 검토 중");
+        assert_eq!(shown[4].to_string(), "▌ 생각: 검토 중");
+        assert_eq!(live(&chat)[4], "▌ 생각: 검토 중");
     }
 
     #[tokio::test]

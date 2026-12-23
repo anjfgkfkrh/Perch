@@ -31,7 +31,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     markdown::LinkMark,
-    render::render_message_links,
+    render::{UserAnchor, render_message_links, render_sticky_prompt, user_anchor},
     room::{Message, MessageKind, Room},
     settings::{Style, Tools},
     theme::Theme,
@@ -44,6 +44,7 @@ pub(super) struct Screen {
     pub(super) history: History,
     pub(super) theme: Arc<Theme>,
     history_area: Rect,
+    sticky_rows: u16,
     pub(super) history_width: u16,
     /// What to suggest above the notices of a room with no conversation yet.
     pub(super) welcome: Option<Welcome>,
@@ -196,6 +197,7 @@ impl Screen {
             history: History::default(),
             theme: Arc::default(),
             history_area: Rect::default(),
+            sticky_rows: 0,
             history_width,
             welcome: None,
             restore,
@@ -224,6 +226,7 @@ impl Screen {
             };
             self.history.resize(usize::from(self.history_area.height));
             if self.welcome.is_some() {
+                self.sticky_rows = 0;
                 let lines = self.history.visible(
                     usize::from(self.history_area.height),
                     usize::from(self.history_area.width),
@@ -231,7 +234,8 @@ impl Screen {
                 );
                 frame.render_widget(Paragraph::new(lines), self.history_area);
             } else {
-                draw_history(frame, self.history_area, &self.history, &self.theme);
+                self.sticky_rows =
+                    draw_history(frame, self.history_area, &self.history, &self.theme);
             }
         })?;
         Ok(())
@@ -245,6 +249,9 @@ impl Screen {
             }
             KeyCode::Home | KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.history.edge(key.code == KeyCode::Home, height);
+            }
+            KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.history.jump_user(key.code == KeyCode::Up, height);
             }
             _ => return false,
         }
@@ -260,21 +267,34 @@ impl Screen {
             self.history
                 .wheel(mouse.kind == MouseEventKind::ScrollUp, height);
         }
-        let inside = self.history_area.contains((mouse.column, mouse.row).into());
+        let sticky_area = Rect {
+            height: self.sticky_rows,
+            ..self.history_area
+        };
+        let body_area = Rect {
+            y: self.history_area.y + self.sticky_rows,
+            height: self.history_area.height.saturating_sub(self.sticky_rows),
+            ..self.history_area
+        };
         let start = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+        if start && sticky_area.contains((mouse.column, mouse.row).into()) {
+            self.history.jump_to_sticky(height);
+            return None;
+        }
+        let inside = body_area.contains((mouse.column, mouse.row).into());
         let end = mouse.kind == MouseEventKind::Up(MouseButton::Left);
         if inside && (start || end || mouse.kind == MouseEventKind::Drag(MouseButton::Left)) {
             self.history.select(
-                usize::from(mouse.row - self.history_area.y),
-                usize::from(mouse.column - self.history_area.x),
-                height,
+                usize::from(mouse.row - body_area.y),
+                usize::from(mouse.column - body_area.x),
+                usize::from(body_area.height),
                 start,
             );
         }
         if end {
             return self
                 .history
-                .finish_selection(usize::from(self.history_area.width));
+                .finish_selection(usize::from(body_area.width));
         }
         None
     }
@@ -312,7 +332,7 @@ impl Screen {
         after: usize,
         through: usize,
     ) {
-        let (lines, links) = history_lines(
+        let (lines, links, anchors) = history_lines(
             room,
             style,
             tools,
@@ -321,7 +341,7 @@ impl Screen {
             self.history_width,
             &self.theme,
         );
-        self.history.replace(lines, links);
+        self.history.replace_anchored(lines, links, anchors);
     }
 }
 
@@ -333,18 +353,24 @@ fn history_lines(
     through: usize,
     width: u16,
     theme: &Arc<Theme>,
-) -> (Vec<Line<'static>>, Vec<LinkMark>) {
+) -> (Vec<Line<'static>>, Vec<LinkMark>, Vec<UserAnchor>) {
     let mut lines = Vec::new();
     let mut links = Vec::new();
+    let mut anchors = Vec::new();
     for message in room.messages.iter().take(through).skip(after) {
+        let start = lines.len();
+        if let Some(mut anchor) = user_anchor(room, message) {
+            anchor.line = start;
+            anchors.push(anchor);
+        }
         let (rows, mut marks) = render_message_links(room, message, style, width, tools, theme);
         for mark in &mut marks {
-            mark.line += lines.len();
+            mark.line += start;
         }
         lines.extend(rows);
         links.extend(marks);
     }
-    (lines, links)
+    (lines, links, anchors)
 }
 
 /// Icon and faint guide at the top of `area`, leaving `notices` rows for the history below.
@@ -371,31 +397,52 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, welcome: &Welcome, notices: u
     (top + guide_height + 1 - area.y).min(area.height - notices)
 }
 
-fn draw_history(frame: &mut Frame<'_>, area: Rect, history: &History, theme: &Theme) {
+fn draw_history(frame: &mut Frame<'_>, area: Rect, history: &History, theme: &Theme) -> u16 {
     if history.is_empty() {
         logo::draw(frame, area, 0);
-        return;
+        return 0;
     }
+    let total_height = usize::from(area.height);
+    let sticky_rows = if total_height >= 4
+        && let Some(anchor) = history.sticky_anchor(total_height)
+    {
+        let sticky_lines = render_sticky_prompt(anchor, area.width, theme);
+        let rows = u16::try_from(sticky_lines.len())
+            .unwrap_or(0)
+            .min(area.height);
+        frame.render_widget(
+            Paragraph::new(sticky_lines),
+            Rect::new(area.x, area.y, area.width, rows),
+        );
+        rows
+    } else {
+        0
+    };
+    let body_area = Rect {
+        y: area.y + sticky_rows,
+        height: area.height.saturating_sub(sticky_rows),
+        ..area
+    };
     let lines = history.visible(
-        usize::from(area.height),
-        usize::from(area.width),
+        usize::from(body_area.height),
+        usize::from(body_area.width),
         theme.selection,
     );
-    frame.render_widget(Paragraph::new(lines), area);
-    let width = usize::from(area.width);
-    let height = usize::from(area.height);
+    frame.render_widget(Paragraph::new(lines), body_area);
+    let width = usize::from(body_area.width);
+    let height = usize::from(body_area.height);
     let buffer = frame.buffer_mut();
     for (link, row, column) in history.visible_links(height, width) {
         let end = (column + link.width).min(width);
         if column >= end || link.url.chars().any(char::is_control) {
             continue;
         }
-        let y = area.y + row as u16;
+        let y = body_area.y + row as u16;
         let open = format!("\x1b]8;;{}\x1b\\", link.url);
         let close = "\x1b]8;;\x1b\\";
         let mut cursor = column;
         while cursor < end {
-            let cell = &mut buffer[(area.x + cursor as u16, y)];
+            let cell = &mut buffer[(body_area.x + cursor as u16, y)];
             let symbol = cell.symbol();
             let cell_width = symbol.width().max(1);
             // The terminal diff may redraw a single glyph, for example when the selection moves.
@@ -406,6 +453,7 @@ fn draw_history(frame: &mut Frame<'_>, area: Rect, history: &History, theme: &Th
             cursor += cell_width;
         }
     }
+    sticky_rows
 }
 
 pub(super) fn input_box_height(input: &InputLine) -> u16 {
@@ -416,8 +464,13 @@ pub(super) fn focus_height(height: u16) -> u16 {
     (height / 2).max(6).min(height.saturating_sub(1))
 }
 
-pub(super) fn draw_input_box(frame: &mut Frame<'_>, area: Rect, theme: &Theme) -> Rect {
-    draw_focus_box(frame, area, theme.border, Line::default())
+pub(super) fn draw_input_box(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &Theme,
+    title: Line<'_>,
+) -> Rect {
+    draw_focus_box(frame, area, theme.border, title)
 }
 
 pub(super) fn draw_focus_box(
@@ -750,7 +803,8 @@ mod tests {
         "가나".chars().for_each(|ch| input.insert(ch));
         terminal
             .draw(|frame| {
-                let inner = draw_input_box(frame, frame.area(), &Default::default());
+                let inner =
+                    draw_input_box(frame, frame.area(), &Default::default(), Line::default());
                 draw_input(frame, inner, "> ", &mut input);
             })
             .unwrap();
@@ -775,7 +829,9 @@ mod tests {
             Vec::new(),
         );
         terminal
-            .draw(|frame| draw_history(frame, frame.area(), &history, &Default::default()))
+            .draw(|frame| {
+                draw_history(frame, frame.area(), &history, &Default::default());
+            })
             .unwrap();
         let rows = (0..5)
             .map(|y| {
@@ -808,15 +864,15 @@ mod tests {
             result: None,
         });
         for (style, inset) in [(Style::Box, 2), (Style::Plain, 2)] {
-            let (lines, links) =
+            let (lines, links, _) =
                 history_lines(&room, style, Tools::On, 0, 1, 40, &Default::default());
             assert_eq!(links[0].line, 2);
             assert_eq!(links[0].column, inset);
-            let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
             let mut history = History::default();
             history.append(vec![Line::raw("older message")], Vec::new());
             history.append(lines, links);
-            let area = Rect::new(0, 1, 40, if style == Style::Box { 5 } else { 4 });
+            let area = Rect::new(0, 1, 40, if style == Style::Box { 6 } else { 5 });
             terminal
                 .draw(|frame| {
                     draw_history(frame, area, &history, &Default::default());
@@ -874,7 +930,7 @@ mod tests {
         let mut room = Room::new("방");
         room.push_user("first second third fourth fifth sixth", vec![], false);
         let no = room.messages.len();
-        let (wide, wide_links) = history_lines(
+        let (wide, wide_links, _) = history_lines(
             &room,
             Style::Plain,
             Tools::On,
@@ -883,7 +939,7 @@ mod tests {
             42,
             &Default::default(),
         );
-        let (narrow, narrow_links) = history_lines(
+        let (narrow, narrow_links, _) = history_lines(
             &room,
             Style::Plain,
             Tools::On,
@@ -904,7 +960,7 @@ mod tests {
         history.resize(2);
         assert_eq!(history.offset(), original_distance);
         history.edge(false, 2);
-        let (lines, links) = history_lines(
+        let (lines, links, _) = history_lines(
             &room,
             Style::Plain,
             Tools::On,
@@ -916,6 +972,56 @@ mod tests {
         history.replace(lines, links);
         history.resize(2);
         assert_eq!(history.offset(), 0);
+    }
+
+    #[test]
+    fn sticky_prompt_shows_only_when_user_message_scrolls_off_top() {
+        use crate::config::Company;
+
+        let mut room = Room::new("방");
+        let ai = room.add_participant(Company::Anthropic, "opus", "high").id;
+        room.push_user("세션 만료 시 자동 갱신 구조", vec![ai], false);
+        room.push_ai(ai, "1\n2\n3\n4\n5\n6\n7\n8", vec![]);
+        let no = room.messages.len();
+        let (lines, links, anchors) = history_lines(
+            &room,
+            Style::Plain,
+            Tools::Off,
+            0,
+            no,
+            60,
+            &Default::default(),
+        );
+        let mut history = History::default();
+        history.replace_anchored(lines, links, anchors);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        let mut sticky_rows = 0;
+        terminal
+            .draw(|frame| {
+                sticky_rows = draw_history(frame, frame.area(), &history, &Default::default());
+            })
+            .unwrap();
+        assert_eq!(sticky_rows, 2);
+        let top_row: String = (0..60)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        let compact = top_row.replace(' ', "");
+        assert!(compact.contains("#U1나"));
+        assert!(compact.contains("세션만료시자동갱신구조"));
+        let divider: String = (0..60)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(divider.chars().all(|ch| ch == '─'));
+
+        // Jumping to the user prompt brings it into view and hides the sticky bar.
+        history.jump_to_sticky(6);
+        terminal
+            .draw(|frame| {
+                sticky_rows = draw_history(frame, frame.area(), &history, &Default::default());
+            })
+            .unwrap();
+        assert_eq!(sticky_rows, 0);
     }
 
     #[test]

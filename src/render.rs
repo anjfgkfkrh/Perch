@@ -11,6 +11,79 @@ use std::sync::Arc;
 use crate::settings::{Style, Tools};
 use crate::text::{ellipsize, wrap};
 
+const PLAIN_BAR: &str = "▌ ";
+const PLAIN_BAR_NARROW: &str = "▌";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserAnchor {
+    pub line: usize,
+    pub label: String,
+    pub summary: String,
+}
+
+pub(crate) fn user_anchor(room: &Room, msg: &Message) -> Option<UserAnchor> {
+    let MessageKind::User {
+        no,
+        targets,
+        tagged,
+    } = &msg.kind
+    else {
+        return None;
+    };
+    let recipients = user_recipients(room, targets, *tagged);
+    let label = format!("#U{no} 나{recipients}");
+    let summary = msg
+        .body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(UserAnchor {
+        line: 0,
+        label,
+        summary,
+    })
+}
+
+pub(crate) fn render_sticky_prompt(
+    anchor: &UserAnchor,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    if width == 0 {
+        return Vec::new();
+    }
+    let label_style = TextStyle::default()
+        .fg(theme.user.header)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    if anchor.summary.is_empty() || width < 10 {
+        spans.push(Span::styled(ellipsize(&anchor.label, width), label_style));
+    } else {
+        let max_label = (width / 2).max(8).min(width);
+        let label = ellipsize(&anchor.label, max_label);
+        let used = label.width();
+        spans.push(Span::styled(label, label_style));
+        let sep = " · ";
+        if used + sep.width() < width {
+            spans.push(Span::styled(sep, Theme::dim(theme.status)));
+            let remaining = width - used - sep.width();
+            spans.push(Span::raw(ellipsize(&anchor.summary, remaining)));
+        }
+    }
+    let rule = Line::styled(
+        "─".repeat(width),
+        TextStyle::default()
+            .fg(theme.border)
+            .add_modifier(Modifier::DIM),
+    );
+    vec![Line::from(spans), rule]
+}
+
+pub(crate) fn is_plain_gutter(span: &Span<'_>) -> bool {
+    matches!(span.content.as_ref(), PLAIN_BAR | PLAIN_BAR_NARROW) && span.style.fg.is_some()
+}
+
 pub fn render_message(
     room: &Room,
     msg: &Message,
@@ -50,20 +123,16 @@ pub fn render_message_links(
             model,
             forward_to,
         } => {
-            let mut name = format!("#{no} {}", room.name_of(*from).unwrap_or("?"));
-            if !forward_to.is_empty() {
-                let targets = forward_to
-                    .iter()
-                    .map(|id| format!("@{}", room.name_of(*id).unwrap_or("?")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                name.push_str(" → ");
-                name.push_str(&targets);
-            }
+            let name = format!("#{no} {}", room.name_of(*from).unwrap_or("?"));
+            let targets: Vec<_> = forward_to
+                .iter()
+                .map(|id| (*id, room.name_of(*id).unwrap_or("?")))
+                .collect();
             render_ai(
                 AiBlock {
                     from: *from,
                     name: &name,
+                    forward_to: &targets,
                     model,
                     body: &msg.body,
                     traces: msg
@@ -132,18 +201,38 @@ fn render_user(
     let mut rows: Vec<_> = wrap(body, body_width).into_iter().map(Line::raw).collect();
     let longest = rows.iter().map(Line::width).max().unwrap_or(0);
     let border = TextStyle::default().fg(theme.user.header);
-    let block_width = if boxed {
+    if boxed {
         let block_width = (longest + padding).max(header.width() + 6).min(max_width);
-        bordered(&header, &mut rows, block_width, padding, border, true);
-        block_width
+        let header_spans = if header.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::styled(header, border)]
+        };
+        bordered(&header_spans, &mut rows, block_width, padding, border, true);
+        indent_rows(&mut rows, width - block_width);
     } else {
         let block_width = longest.max(header.width());
-        let header_indent = block_width - header.width();
-        rows.insert(0, Line::styled(header, border));
-        indent_rows(&mut rows[..1], header_indent);
-        block_width
-    };
-    indent_rows(&mut rows, width - block_width);
+        indent_rows(&mut rows, width - block_width);
+        let rule = TextStyle::default()
+            .fg(theme.border)
+            .add_modifier(Modifier::DIM);
+        let header_line = if width >= header.width() + 4 {
+            let left = "─".repeat(width - header.width() - 3);
+            Line::from(vec![
+                Span::styled(left, rule),
+                Span::styled(format!(" {header} "), border.add_modifier(Modifier::BOLD)),
+                Span::styled("─", rule),
+            ])
+        } else {
+            let mut line = Line::styled(header, border.add_modifier(Modifier::BOLD));
+            let indent = width.saturating_sub(line.width());
+            if indent > 0 {
+                line.spans.insert(0, Span::raw(" ".repeat(indent)));
+            }
+            line
+        };
+        rows.insert(0, header_line);
+    }
     rows.push(Line::default());
     rows
 }
@@ -151,6 +240,7 @@ fn render_user(
 pub(crate) struct AiBlock<'a, T> {
     pub from: u32,
     pub name: &'a str,
+    pub forward_to: &'a [(u32, &'a str)],
     pub model: &'a str,
     pub body: &'a str,
     pub traces: T,
@@ -209,23 +299,32 @@ pub(crate) fn render_ai<'a>(
         ));
     }
     if boxed {
-        let header = ellipsize(
-            &format!("{}{model}", block.name),
+        let header = ai_header_spans(
+            block.name,
+            block.forward_to,
+            &model,
+            title,
+            title,
+            false,
             block_width.saturating_sub(6),
+            theme,
         );
         bordered(&header, &mut rows, block_width, padding, title, false);
     } else {
-        let name = ellipsize(block.name, inner);
-        let model = ellipsize(&model, inner - name.width());
-        rows.insert(
-            0,
-            Line::from(vec![
-                Span::styled(name, title.add_modifier(Modifier::BOLD)),
-                Span::styled(model, Theme::dim(theme.status)),
-            ]),
+        let header = ai_header_spans(
+            block.name,
+            block.forward_to,
+            &model,
+            title.add_modifier(Modifier::BOLD),
+            Theme::dim(theme.status),
+            true,
+            inner,
+            theme,
         );
-        indent_rows(&mut rows, padding);
+        rows.insert(0, Line::from(header));
+        bar_rows(&mut rows, padding, title);
     }
+    rows.push(Line::default());
     rows.push(Line::default());
     (rows, marks)
 }
@@ -285,23 +384,94 @@ pub(crate) fn participant_color(from: u32, theme: &Theme) -> Color {
     ai_palette(from, theme).header
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ai_header_spans(
+    name: &str,
+    forward_to: &[(u32, &str)],
+    model: &str,
+    name_style: TextStyle,
+    meta_style: TextStyle,
+    bold_targets: bool,
+    max_width: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(name.to_owned(), name_style)];
+    if !forward_to.is_empty() {
+        spans.push(Span::styled(" → ", meta_style));
+        for (index, &(id, target)) in forward_to.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(", ", meta_style));
+            }
+            let mut target_style = TextStyle::default().fg(participant_color(id, theme));
+            if bold_targets {
+                target_style = target_style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(format!("@{target}"), target_style));
+        }
+    }
+    spans.push(Span::styled(model.to_owned(), meta_style));
+    truncate_spans(spans, max_width)
+}
+
+fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(Span::width).sum();
+    if total <= max_width {
+        return spans;
+    }
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let limit = max_width - 1;
+    let mut used = 0;
+    let mut out = Vec::new();
+    let mut last_style = TextStyle::default();
+    for span in spans {
+        last_style = span.style;
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + w > limit {
+                if !text.is_empty() {
+                    out.push(Span::styled(text, span.style));
+                }
+                out.push(Span::styled("…", span.style));
+                return out;
+            }
+            used += w;
+            text.push(ch);
+        }
+        if !text.is_empty() {
+            out.push(Span::styled(text, span.style));
+        }
+    }
+    out.push(Span::styled("…", last_style));
+    out
+}
+
 fn bordered(
-    header: &str,
+    header: &[Span<'static>],
     rows: &mut Vec<Line<'static>>,
     width: usize,
     padding: usize,
     border: TextStyle,
     right_align: bool,
 ) {
-    let top = if width >= 7 && !header.is_empty() {
-        let bars = "─".repeat(width - header.width() - 5);
+    let header_width: usize = header.iter().map(Span::width).sum();
+    let top = if width >= 7 && header_width > 0 {
+        let bars = "─".repeat(width - header_width - 5);
+        let mut spans = Vec::with_capacity(header.len() + 2);
         if right_align {
-            format!("┌{bars} {header} ─┐")
+            spans.push(Span::styled(format!("┌{bars} "), border));
+            spans.extend(header.iter().cloned());
+            spans.push(Span::styled(" ─┐", border));
         } else {
-            format!("┌─ {header} {bars}┐")
+            spans.push(Span::styled("┌─ ", border));
+            spans.extend(header.iter().cloned());
+            spans.push(Span::styled(format!(" {bars}┐"), border));
         }
+        Line::from(spans)
     } else {
-        format!("┌{}┐", "─".repeat(width - 2))
+        Line::styled(format!("┌{}┐", "─".repeat(width - 2)), border)
     };
     let (left, right) = if padding == 4 {
         ("│ ", " │")
@@ -321,8 +491,24 @@ fn bordered(
         row.spans.insert(0, Span::styled(left, border));
         row.spans.push(Span::styled(right, border));
     }
-    rows.insert(0, Line::styled(top, border));
+    rows.insert(0, top);
     rows.push(Line::styled(format!("└{}┘", "─".repeat(width - 2)), border));
+}
+
+fn bar_rows(rows: &mut [Line<'static>], padding: usize, bar_style: TextStyle) {
+    let prefix = match padding {
+        0 => return,
+        1 => PLAIN_BAR_NARROW,
+        _ => PLAIN_BAR,
+    };
+    let bar = Span::styled(prefix, bar_style);
+    for row in rows {
+        let body_style = std::mem::take(&mut row.style);
+        for span in &mut row.spans {
+            span.style = body_style.patch(span.style);
+        }
+        row.spans.insert(0, bar.clone());
+    }
 }
 
 fn indent_rows(rows: &mut [Line<'static>], indent: usize) {
@@ -467,7 +653,11 @@ mod tests {
         );
         assert_eq!(
             rows.iter().map(Line::to_string).collect::<Vec<_>>(),
-            ["  #1 claude · opus", "  ▸ Read(a.txt)", "  답변", ""]
+            ["▌ #1 claude · opus", "▌ ▸ Read(a.txt)", "▌ 답변", "", ""]
+        );
+        assert_eq!(
+            rows[0].spans[0].style,
+            TextStyle::default().fg(theme.ai[0].header)
         );
         assert_eq!(
             rows[0].spans[1].style,
@@ -476,7 +666,11 @@ mod tests {
                 .add_modifier(Modifier::BOLD)
         );
         assert_eq!(rows[0].spans[2].style, Theme::dim(theme.status));
-        assert_eq!(rows[1].style, Theme::dim(theme.trace));
+        assert_eq!(
+            rows[1].spans[0].style,
+            TextStyle::default().fg(theme.ai[0].header)
+        );
+        assert_eq!(rows[1].spans[1].style, Theme::dim(theme.trace));
     }
 
     #[test]
@@ -593,9 +787,23 @@ mod tests {
         room.rename("gpt", "수신").unwrap();
         room.kick("수신").unwrap();
         let msg = room.message_by_no(crate::room::MessageRef::Ai(no)).unwrap();
+        let theme = Arc::new(Theme::default());
         for style in [Style::Box, Style::Plain] {
-            let lines = render_message(&room, msg, style, 80, Tools::Off, &Arc::default());
+            let lines = render_message(&room, msg, style, 80, Tools::Off, &theme);
             assert!(lines[0].to_string().contains("#1 발신 → @수신 · opus-5.5"));
+            let sender = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.content == "#1 발신")
+                .unwrap();
+            let target = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.content == "@수신")
+                .unwrap();
+            assert_eq!(sender.style.fg, Some(participant_color(from, &theme)));
+            assert_eq!(target.style.fg, Some(participant_color(to, &theme)));
+            assert_ne!(sender.style.fg, target.style.fg);
         }
     }
 
@@ -617,6 +825,20 @@ mod tests {
         assert_eq!(plain[1].to_string(), "  한글");
         assert_eq!(plain[2].to_string(), "  abcdef");
         assert_eq!(plain[3].width(), 0);
+
+        // Wider plain user header includes a full-width top rule.
+        let wide_plain = render_message(
+            &room,
+            room.message_by_no(crate::room::MessageRef::User(no))
+                .unwrap(),
+            Style::Plain,
+            30,
+            Tools::Off,
+            &Arc::default(),
+        );
+        assert_eq!(wide_plain[0].width(), 30);
+        assert!(wide_plain[0].to_string().starts_with("───"));
+        assert!(wide_plain[0].to_string().ends_with(" #U1 나 ─"));
 
         for style in [Style::Box, Style::Plain] {
             let lines = render_message(

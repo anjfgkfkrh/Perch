@@ -7,6 +7,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::markdown::LinkMark;
+use crate::render::{UserAnchor, is_plain_gutter};
 
 type Point = (usize, usize);
 
@@ -14,6 +15,7 @@ type Point = (usize, usize);
 pub(super) struct History {
     lines: Vec<Line<'static>>,
     links: Vec<LinkMark>,
+    anchors: Vec<UserAnchor>,
     tail: Vec<Line<'static>>,
     tail_links: Vec<LinkMark>,
     offset: usize,
@@ -49,10 +51,34 @@ impl History {
         self.lines.extend(lines);
     }
 
+    pub(super) fn append_anchored(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        links: Vec<LinkMark>,
+        anchor: Option<UserAnchor>,
+    ) {
+        if let Some(mut anchor) = anchor {
+            anchor.line = self.lines.len();
+            self.anchors.push(anchor);
+        }
+        self.append(lines, links);
+    }
+
     pub(super) fn replace(&mut self, lines: Vec<Line<'static>>, links: Vec<LinkMark>) {
         self.lines = lines;
         self.links = links;
+        self.anchors.clear();
         self.selection = None;
+    }
+
+    pub(super) fn replace_anchored(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        links: Vec<LinkMark>,
+        anchors: Vec<UserAnchor>,
+    ) {
+        self.replace(lines, links);
+        self.anchors = anchors;
     }
 
     pub(super) fn replace_tail(&mut self, lines: Vec<Line<'static>>, links: Vec<LinkMark>) {
@@ -110,6 +136,37 @@ impl History {
         self.resize(height);
     }
 
+    pub(super) fn sticky_anchor(&self, height: usize) -> Option<&UserAnchor> {
+        let top = self.top(height);
+        self.anchors
+            .iter()
+            .rfind(|anchor| anchor.line <= top)
+            .filter(|anchor| anchor.line < top)
+    }
+
+    pub(super) fn jump_user(&mut self, up: bool, height: usize) {
+        let top = self.top(height);
+        let max = self.len().saturating_sub(height);
+        if up {
+            if let Some(anchor) = self.anchors.iter().rfind(|anchor| anchor.line < top) {
+                self.offset = max.saturating_sub(anchor.line);
+            }
+        } else if let Some(anchor) = self.anchors.iter().find(|anchor| anchor.line > top) {
+            self.offset = max.saturating_sub(anchor.line);
+        } else {
+            self.offset = 0;
+        }
+        self.resize(height);
+    }
+
+    pub(super) fn jump_to_sticky(&mut self, height: usize) {
+        if let Some(line) = self.sticky_anchor(height).map(|anchor| anchor.line) {
+            let max = self.len().saturating_sub(height);
+            self.offset = max.saturating_sub(line);
+            self.resize(height);
+        }
+    }
+
     fn scroll(&mut self, up: bool, amount: usize, height: usize) {
         let offset = self.offset.min(self.len().saturating_sub(height));
         self.offset = if up {
@@ -142,7 +199,12 @@ impl History {
                 let spans = line
                     .spans
                     .iter()
-                    .flat_map(|span| {
+                    .enumerate()
+                    .flat_map(|(span_index, span)| {
+                        if span_index == 0 && is_plain_gutter(span) {
+                            column += span.width();
+                            return vec![span.clone()];
+                        }
                         span.content
                             .chars()
                             .map(|ch| {
@@ -225,13 +287,23 @@ impl History {
             let text: String = line
                 .spans
                 .iter()
-                .flat_map(|span| span.content.chars())
-                .filter(|&ch| touches(&columns, &mut column, ch))
+                .enumerate()
+                .flat_map(|(span_index, span)| {
+                    if span_index == 0 && is_plain_gutter(span) {
+                        column += span.width();
+                        return Vec::new();
+                    }
+                    span.content
+                        .chars()
+                        .filter(|&ch| touches(&columns, &mut column, ch))
+                        .collect::<Vec<_>>()
+                })
                 .collect();
             rows.push(text.trim_end().to_owned());
         }
         self.selection = None;
-        Some(rows.join("\n"))
+        let joined = rows.join("\n");
+        (!joined.is_empty()).then_some(joined)
     }
 
     fn selected_columns(&self, index: usize) -> Option<std::ops::RangeInclusive<usize>> {
@@ -365,5 +437,104 @@ mod tests {
         history.select(0, 1, 4, false);
         assert_eq!(history.finish_selection(10), None);
         assert!(history.selection.is_none());
+    }
+
+    #[test]
+    fn selection_excludes_plain_left_bar_from_highlight_and_copy() {
+        let mut room = crate::room::Room::new("방");
+        let id = room
+            .add_participant(crate::config::Company::Anthropic, "opus", "high")
+            .id;
+        room.push_ai(id, "첫째 줄\n둘째 줄", vec![]);
+        let theme = std::sync::Arc::new(crate::theme::Theme::default());
+        let rows = crate::render::render_message(
+            &room,
+            &room.messages[0],
+            crate::settings::Style::Plain,
+            40,
+            crate::settings::Tools::Off,
+            &theme,
+        );
+        let mut history = History::default();
+        history.replace(rows, Vec::new());
+
+        // Drag from col 0 (over the `▌ ` gutter) across header and body lines.
+        history.select(0, 0, 10, true);
+        history.select(2, 10, 10, false);
+        let visible = history.visible(10, 40, theme.selection);
+        for row in &visible[..3] {
+            assert_eq!(row.spans[0].content, "▌ ");
+            assert!(!row.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+            assert!(row.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        }
+        assert_eq!(
+            history.finish_selection(40).as_deref(),
+            Some("#1 claude · opus\n첫째 줄\n둘째 줄")
+        );
+
+        // Dragging only over the gutter copies nothing.
+        history.select(1, 0, 10, true);
+        history.select(1, 1, 10, false);
+        assert_eq!(history.finish_selection(40), None);
+
+        // Partial drag starting inside body text keeps exact column alignment.
+        history.select(1, 2, 10, true);
+        history.select(1, 5, 10, false);
+        assert_eq!(history.finish_selection(40).as_deref(), Some("첫째"));
+    }
+
+    #[test]
+    fn jump_user_moves_between_user_anchors_and_back_to_bottom() {
+        let mut history = History::default();
+        for i in 1..=3 {
+            history.append_anchored(
+                vec![Line::raw(format!("#U{i} 나")), Line::raw(format!("질문 {i}"))],
+                Vec::new(),
+                Some(UserAnchor {
+                    line: 0,
+                    label: format!("#U{i} 나"),
+                    summary: format!("질문 {i}"),
+                }),
+            );
+            history.append(
+                (0..8).map(|n| Line::raw(format!("ai {i}-{n}"))).collect(),
+                Vec::new(),
+            );
+        }
+        // 30 lines total, anchors at 0, 10, 20. Viewport height = 6 -> bottom top = 24.
+        assert_eq!(
+            history.sticky_anchor(6).map(|a| a.label.as_str()),
+            Some("#U3 나")
+        );
+
+        history.jump_user(true, 6);
+        assert_eq!(history.top(6), 20);
+        // When landed directly on #U3, no sticky banner for #U2 is shown above it.
+        assert_eq!(history.sticky_anchor(6), None);
+
+        // Scrolling 1 line up into #U2's replies switches the sticky banner to #U2.
+        history.scroll(true, 1, 6);
+        assert_eq!(history.top(6), 19);
+        assert_eq!(
+            history.sticky_anchor(6).map(|a| a.label.as_str()),
+            Some("#U2 나")
+        );
+
+        history.jump_user(true, 6);
+        assert_eq!(history.top(6), 10);
+        assert_eq!(history.sticky_anchor(6), None);
+
+        history.jump_user(true, 6);
+        assert_eq!(history.top(6), 0);
+        assert_eq!(history.sticky_anchor(6), None);
+
+        // Moving forward visits 10, 20, then returns to the bottom (24).
+        history.jump_user(false, 6);
+        assert_eq!(history.top(6), 10);
+        history.jump_user(false, 6);
+        assert_eq!(history.top(6), 20);
+        history.jump_user(false, 6);
+        assert_eq!(history.top(6), 24);
+        assert_eq!(history.offset(), 0);
     }
 }
