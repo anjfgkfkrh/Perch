@@ -7,7 +7,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::markdown::LinkMark;
-use crate::render::{UserAnchor, is_plain_gutter};
+use crate::render::{UserAnchor, is_plain_gutter, is_plain_right_gutter};
 
 type Point = (usize, usize);
 
@@ -196,13 +196,15 @@ impl History {
                     return line.clone();
                 };
                 let mut column = alignment_offset(line, width);
-                let gutter = gutter_end_index(line);
+                let (left_gutter, right_gutter) = gutter_bounds(line);
                 let spans = line
                     .spans
                     .iter()
                     .enumerate()
                     .flat_map(|(span_index, span)| {
-                        if gutter.is_some_and(|end| span_index <= end) {
+                        if left_gutter.is_some_and(|end| span_index <= end)
+                            || right_gutter.is_some_and(|start| span_index >= start)
+                        {
                             column += span.width();
                             return vec![span.clone()];
                         }
@@ -285,13 +287,15 @@ impl History {
             let line = self.line(index);
             let columns = self.selected_columns(index).expect("selected row");
             let mut column = alignment_offset(line, width);
-            let gutter = gutter_end_index(line);
+            let (left_gutter, right_gutter) = gutter_bounds(line);
             let text: String = line
                 .spans
                 .iter()
                 .enumerate()
                 .flat_map(|(span_index, span)| {
-                    if gutter.is_some_and(|end| span_index <= end) {
+                    if left_gutter.is_some_and(|end| span_index <= end)
+                        || right_gutter.is_some_and(|start| span_index >= start)
+                    {
                         column += span.width();
                         return Vec::new();
                     }
@@ -319,11 +323,26 @@ impl History {
     }
 }
 
-fn gutter_end_index(line: &Line<'_>) -> Option<usize> {
-    line.spans
+fn gutter_bounds(line: &Line<'_>) -> (Option<usize>, Option<usize>) {
+    let left = line
+        .spans
         .iter()
         .position(|span| !span.content.chars().all(|ch| ch == ' '))
-        .filter(|&index| is_plain_gutter(&line.spans[index]))
+        .filter(|&index| is_plain_gutter(&line.spans[index]));
+    let right = line
+        .spans
+        .last()
+        .is_some_and(is_plain_right_gutter)
+        .then(|| line.spans.len() - 1);
+    let left = left.or_else(|| {
+        right.and_then(|_| {
+            line.spans
+                .first()
+                .is_some_and(|span| span.content.chars().all(|ch| ch == ' '))
+                .then_some(0)
+        })
+    });
+    (left, right)
 }
 
 fn alignment_offset(line: &Line<'_>, width: usize) -> usize {

@@ -13,6 +13,8 @@ use crate::text::{ellipsize, wrap};
 
 const PLAIN_BAR: &str = "▌ ";
 const PLAIN_BAR_NARROW: &str = "▌";
+const PLAIN_RIGHT_BAR: &str = " ▐";
+const PLAIN_RIGHT_BAR_NARROW: &str = "▐";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserAnchor {
@@ -82,6 +84,13 @@ pub(crate) fn render_sticky_prompt(
 
 pub(crate) fn is_plain_gutter(span: &Span<'_>) -> bool {
     matches!(span.content.as_ref(), PLAIN_BAR | PLAIN_BAR_NARROW) && span.style.fg.is_some()
+}
+
+pub(crate) fn is_plain_right_gutter(span: &Span<'_>) -> bool {
+    matches!(
+        span.content.as_ref(),
+        PLAIN_RIGHT_BAR | PLAIN_RIGHT_BAR_NARROW
+    ) && span.style.fg.is_some()
 }
 
 pub fn render_message(
@@ -215,9 +224,9 @@ fn render_user(
         bordered(&header_spans, &mut rows, block_width, padding, border, true);
         indent_rows(&mut rows, width - block_width);
     } else {
-        bar_rows(&mut rows, padding, border);
-        let longest = rows.iter().map(Line::width).max().unwrap_or(0);
-        let block_width = longest.max(header.width());
+        let content_width = longest.max(header.width().saturating_sub(padding));
+        right_bar_rows(&mut rows, content_width, padding, border);
+        let block_width = (content_width + padding).min(width);
         indent_rows(&mut rows, width - block_width);
         let rule = TextStyle::default()
             .fg(theme.border)
@@ -501,6 +510,31 @@ fn bordered(
     rows.push(Line::styled(format!("└{}┘", "─".repeat(width - 2)), border));
 }
 
+fn right_bar_rows(
+    rows: &mut [Line<'static>],
+    content_width: usize,
+    padding: usize,
+    bar_style: TextStyle,
+) {
+    let suffix = match padding {
+        0 => return,
+        1 => PLAIN_RIGHT_BAR_NARROW,
+        _ => PLAIN_RIGHT_BAR,
+    };
+    let bar = Span::styled(suffix, bar_style);
+    for row in rows {
+        let body_style = std::mem::take(&mut row.style);
+        for span in &mut row.spans {
+            span.style = body_style.patch(span.style);
+        }
+        let remaining = content_width.saturating_sub(row.width());
+        if remaining > 0 {
+            row.spans.push(Span::raw(" ".repeat(remaining)));
+        }
+        row.spans.push(bar.clone());
+    }
+}
+
 fn bar_rows(rows: &mut [Line<'static>], padding: usize, bar_style: TextStyle) {
     let prefix = match padding {
         0 => return,
@@ -731,7 +765,7 @@ mod tests {
             let short = rows[2].to_string();
             let start = long.find("가나다라마바사").unwrap();
             assert_eq!(short.find("짧음"), Some(start));
-            let right_border = if style == Style::Box { " │" } else { "" };
+            let right_border = if style == Style::Box { " │" } else { " ▐" };
             assert_eq!(
                 long[..start].width() + "가나다라마바사".width() + right_border.width(),
                 50
@@ -828,8 +862,8 @@ mod tests {
             &Arc::default(),
         );
         assert_eq!(plain[0].width(), 8);
-        assert_eq!(plain[1].to_string(), "▌ 한글");
-        assert_eq!(plain[2].to_string(), "▌ abcdef");
+        assert_eq!(plain[1].to_string(), "한글   ▐");
+        assert_eq!(plain[2].to_string(), "abcdef ▐");
         assert_eq!(plain[3].width(), 0);
 
         // Wider plain user header includes a full-width top rule.

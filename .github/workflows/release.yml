@@ -80,6 +80,7 @@ jobs:
         run: |
           cd assets
           sha256sum *.tar.gz > SHA256SUMS.txt
+          gh release delete "${GITHUB_REF_NAME}" --yes 2>/dev/null || true
           gh release create "${GITHUB_REF_NAME}" \
             --title "perch ${GITHUB_REF_NAME}" \
             --generate-notes \
