@@ -72,7 +72,7 @@ cd perch
 cargo install --path .     # ~/.cargo/bin/perch 로 설치
 ```
 
-> 설치하지 않고 바로 실행해 보려면 `cargo run --release -- [방이름]`을 사용하세요.
+> 설치하지 않고 바로 실행해 보려면 `cargo run --release`를 사용하세요.
 
 ### 3. 실행하고 첫 대화 나누기
 
@@ -80,8 +80,9 @@ cargo install --path .     # ~/.cargo/bin/perch 로 설치
 
 ```sh
 perch              # 새 채팅방 바로 열기
-perch 설계토론      # '설계토론' 방 열기 (없으면 새로 생성)
 perch --resume     # 이 폴더의 이전 채팅방 목록 열기
+perch --version    # 현재 버전 확인
+perch update       # 최신 릴리스로 업데이트
 ```
 
 1. 방이 열리면 **`/add`** 를 입력합니다.
