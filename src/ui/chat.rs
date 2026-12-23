@@ -229,12 +229,10 @@ impl Completion {
         store: &Store,
     ) {
         let (text, cursor) = input.contents();
-        if let Some((choices, available)) =
-            harness_menu::candidates(text, cursor, participants, commands)
-        {
+        if let Some(menu) = harness_menu::candidates(text, cursor, participants, commands) {
             self.harness = true;
-            self.choices = choices;
-            self.notice = (!available).then(|| "명령 목록은 첫 답 뒤에 보입니다".into());
+            self.choices = menu.choices;
+            self.notice = menu.notice;
         } else {
             self.harness = false;
             let mut available = &[][..];
@@ -431,8 +429,18 @@ impl Chat {
         detected_theme: Base,
         theme: Arc<Theme>,
     ) -> Self {
-        let (displayed_through, history) = {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let (displayed_through, history, harness_commands) = {
             let room = room.lock().expect("room mutex poisoned");
+            let mut commands = BTreeMap::new();
+            for ai in &room.participants {
+                let dir = ai.session_dir.as_deref().unwrap_or(&cwd);
+                let cached = store.load_commands(dir, ai.company).unwrap_or_default();
+                let merged = crate::cli::merge_commands(ai.company, &cached);
+                if !merged.is_empty() {
+                    commands.insert(ai.id, merged);
+                }
+            }
             (
                 room.messages.len(),
                 if files.lock().expect("room files mutex poisoned").saved() {
@@ -440,6 +448,7 @@ impl Chat {
                 } else {
                     History::default()
                 },
+                commands,
             )
         };
         Self {
@@ -468,7 +477,7 @@ impl Chat {
             copy_notice: None,
             requests: requests::Requests::default(),
             request_focus: false,
-            harness_commands: BTreeMap::new(),
+            harness_commands,
         }
     }
 

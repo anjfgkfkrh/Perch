@@ -354,17 +354,24 @@ impl<B: Backend> Engine<B> {
     }
 
     fn add_participant(
-        &self,
+        &mut self,
         company: Company,
         model: &str,
         effort: &str,
         events: &mut Vec<Event>,
     ) {
-        let mut room = self.room.lock().expect("room mutex poisoned");
-        let ai = room.add_participant(company, model, effort);
-        let text = format!("{} 참여", ai.name);
-        Self::record_notice(&mut room, events, text);
-        self.save(&room, events);
+        let id = {
+            let mut room = self.room.lock().expect("room mutex poisoned");
+            let ai = room.add_participant(company, model, effort);
+            let id = ai.id;
+            let text = format!("{} 참여", ai.name);
+            Self::record_notice(&mut room, events, text);
+            self.save(&room, events);
+            id
+        };
+        let workdir = self.workdir.clone();
+        self.load_cached_commands(id, company, &workdir, events);
+        self.warm_participant_commands(id, company, workdir, None);
     }
 
     /// A loaded session keeps working in the folder it was made in.
@@ -375,40 +382,48 @@ impl<B: Backend> Engine<B> {
     }
 
     pub(super) fn import_session(
-        &self,
+        &mut self,
         company: Company,
         session: HarnessSession,
         events: &mut Vec<Event>,
     ) {
-        let mut room = self.room.lock().expect("room mutex poisoned");
-        if room
-            .participants
-            .iter()
-            .any(|ai| ai.company == company && ai.session_id.as_deref() == Some(&session.id))
-        {
-            Self::record_notice(&mut room, events, "이미 연결된 세션입니다".into());
-            return;
-        }
-        let model = session
-            .model
-            .unwrap_or_else(|| config::default_model(company).into());
-        let effort = session.effort.unwrap_or_else(|| {
-            config::efforts(company, &model)
-                .first()
-                .copied()
-                .unwrap_or("-")
-                .into()
-        });
-        let text = format!("{} 참여", room.add_participant(company, model, effort).name);
-        let ai = room
-            .participants
-            .last_mut()
-            .expect("participant just added");
-        ai.session_id = Some(session.id);
-        ai.session_dir = self.foreign_dir(session.cwd);
-        ai.guidance_pending = true;
-        Self::record_notice(&mut room, events, text);
-        self.save(&room, events);
+        let foreign = self.foreign_dir(session.cwd);
+        let (id, session_id, workdir) = {
+            let mut room = self.room.lock().expect("room mutex poisoned");
+            if room
+                .participants
+                .iter()
+                .any(|ai| ai.company == company && ai.session_id.as_deref() == Some(&session.id))
+            {
+                Self::record_notice(&mut room, events, "이미 연결된 세션입니다".into());
+                return;
+            }
+            let model = session
+                .model
+                .unwrap_or_else(|| config::default_model(company).into());
+            let effort = session.effort.unwrap_or_else(|| {
+                config::efforts(company, &model)
+                    .first()
+                    .copied()
+                    .unwrap_or("-")
+                    .into()
+            });
+            let text = format!("{} 참여", room.add_participant(company, model, effort).name);
+            let ai = room
+                .participants
+                .last_mut()
+                .expect("participant just added");
+            let id = ai.id;
+            let sid = session.id.clone();
+            ai.session_id = Some(session.id);
+            ai.session_dir = foreign.clone();
+            ai.guidance_pending = true;
+            Self::record_notice(&mut room, events, text);
+            self.save(&room, events);
+            (id, sid, foreign.unwrap_or_else(|| self.workdir.clone()))
+        };
+        self.load_cached_commands(id, company, &workdir, events);
+        self.warm_participant_commands(id, company, workdir, Some(session_id));
     }
 
     pub(super) fn replace_session(
@@ -419,41 +434,44 @@ impl<B: Backend> Engine<B> {
         events: &mut Vec<Event>,
     ) {
         let session_dir = self.foreign_dir(session.cwd);
-        let shared_room = self.room.clone();
-        let mut room = shared_room.lock().expect("room mutex poisoned");
-        if room
-            .participants
-            .iter()
-            .any(|ai| ai.company == company && ai.session_id.as_deref() == Some(&session.id))
+        let workdir = session_dir
+            .clone()
+            .unwrap_or_else(|| self.workdir.clone());
+        let new_session_id = session.id.clone();
         {
-            Self::record_notice(&mut room, events, "이미 연결된 세션입니다".into());
-            return;
+            let shared_room = self.room.clone();
+            let mut room = shared_room.lock().expect("room mutex poisoned");
+            if room
+                .participants
+                .iter()
+                .any(|ai| ai.company == company && ai.session_id.as_deref() == Some(&session.id))
+            {
+                Self::record_notice(&mut room, events, "이미 연결된 세션입니다".into());
+                return;
+            }
+            let Some(ai) = room
+                .participants
+                .iter_mut()
+                .find(|ai| ai.id == id && ai.company == company)
+            else {
+                Self::record_notice(&mut room, events, "세션을 불러올 참여자가 없습니다".into());
+                return;
+            };
+            let short: String = session.id.chars().take(8).collect();
+            let text = format!("{} 세션 불러옴: {short}", ai.name);
+            if let Some(old) = ai.session_id.replace(session.id) {
+                self.close_previous(id, old);
+            }
+            ai.session_dir = session_dir;
+            ai.guidance_pending = true;
+            ai.context_now = None;
+            ai.context_max = None;
+            self.previous_settings.remove(&id);
+            Self::record_notice(&mut room, events, text);
+            self.save(&room, events);
         }
-        let Some(ai) = room
-            .participants
-            .iter_mut()
-            .find(|ai| ai.id == id && ai.company == company)
-        else {
-            Self::record_notice(&mut room, events, "세션을 불러올 참여자가 없습니다".into());
-            return;
-        };
-        let short: String = session.id.chars().take(8).collect();
-        let text = format!("{} 세션 불러옴: {short}", ai.name);
-        if let Some(old) = ai.session_id.replace(session.id) {
-            self.close_previous(id, old);
-        }
-        ai.session_dir = session_dir;
-        ai.guidance_pending = true;
-        ai.context_now = None;
-        ai.context_max = None;
-        self.previous_settings.remove(&id);
-        self.harness_commands.remove(&id);
-        events.push(Event::Commands {
-            from: id,
-            list: Vec::new(),
-        });
-        Self::record_notice(&mut room, events, text);
-        self.save(&room, events);
+        self.load_cached_commands(id, company, &workdir, events);
+        self.warm_participant_commands(id, company, workdir, Some(new_session_id));
     }
 
     fn close_previous(&mut self, id: u32, old_session: String) {
@@ -539,6 +557,7 @@ impl<B: Backend> Engine<B> {
         }
         self.closing.remove(&id);
         self.harness_commands.remove(&id);
+        self.commands_warming.remove(&id);
         self.queues.remove(&id);
         self.previous_settings.remove(&id);
         room.kick(name).expect("participant was found");

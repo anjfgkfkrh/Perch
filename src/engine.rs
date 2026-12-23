@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,7 +11,7 @@ use tokio::{
 
 use crate::{
     cli::{
-        Backend, CliError, CliEvent, CliReply, CliRequest, HarnessCommand, HarnessRequest,
+        self, Backend, CliError, CliEvent, CliReply, CliRequest, HarnessCommand, HarnessRequest,
         Question, RequestAnswer, RequestKind, RequestOption, sessions::HarnessSession,
     },
     commands::Setting,
@@ -274,6 +274,19 @@ enum TaskMsg {
         model: String,
         result: Result<Vec<String>, CliError>,
     },
+    CommandsLoaded {
+        from: u32,
+        company: Company,
+        workdir: PathBuf,
+        result: Result<Option<Vec<HarnessCommand>>, CliError>,
+    },
+}
+
+struct PendingHarnessCommand {
+    targets: Vec<u32>,
+    text: String,
+    attachments: Vec<PathBuf>,
+    waiting: HashSet<u32>,
 }
 
 struct Finished {
@@ -319,6 +332,8 @@ pub struct Engine<B: Backend> {
     next_request_id: u64,
     requests: VecDeque<Pending>,
     harness_commands: HashMap<u32, Vec<HarnessCommand>>,
+    commands_warming: HashSet<u32>,
+    pending_commands: Vec<PendingHarnessCommand>,
     closing: HashMap<u32, watch::Receiver<()>>,
     google_adds: VecDeque<(String, String)>,
     previous_settings: BTreeMap<u32, SessionSettings>,
@@ -359,6 +374,18 @@ impl<B: Backend> Engine<B> {
         workdir: PathBuf,
         tasks: mpsc::UnboundedSender<TaskMsg>,
     ) -> Self {
+        let mut harness_commands = HashMap::new();
+        {
+            let room = room.lock().expect("room mutex poisoned");
+            for ai in &room.participants {
+                let dir = ai.session_dir.as_deref().unwrap_or(&workdir);
+                let cached = store.load_commands(dir, ai.company).unwrap_or_default();
+                let merged = cli::merge_commands(ai.company, &cached);
+                if !merged.is_empty() {
+                    harness_commands.insert(ai.id, merged);
+                }
+            }
+        }
         Self {
             backend,
             room,
@@ -373,7 +400,9 @@ impl<B: Backend> Engine<B> {
             forward_counts: BTreeMap::new(),
             next_request_id: 1,
             requests: VecDeque::new(),
-            harness_commands: HashMap::new(),
+            harness_commands,
+            commands_warming: HashSet::new(),
+            pending_commands: Vec::new(),
             closing: HashMap::new(),
             google_adds: VecDeque::new(),
             previous_settings: BTreeMap::new(),
@@ -386,6 +415,25 @@ impl<B: Backend> Engine<B> {
         events: mpsc::Sender<Event>,
         mut tasks: mpsc::UnboundedReceiver<TaskMsg>,
     ) {
+        let initial: Vec<_> = {
+            let room = self.room.lock().expect("room mutex poisoned");
+            room.participants
+                .iter()
+                .map(|ai| {
+                    (
+                        ai.id,
+                        ai.company,
+                        ai.session_dir
+                            .clone()
+                            .unwrap_or_else(|| self.workdir.clone()),
+                        ai.session_id.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (id, company, dir, session_id) in initial {
+            self.warm_participant_commands(id, company, dir, session_id);
+        }
         loop {
             let before = self.busy();
             let mut changes = Vec::new();
@@ -434,6 +482,14 @@ impl<B: Backend> Engine<B> {
                             self.start_next(to, &mut changes);
                         }
                     }
+                    TaskMsg::CommandsLoaded {
+                        from,
+                        company,
+                        workdir,
+                        result,
+                    } => {
+                        self.finish_commands_loaded(from, company, &workdir, result, &mut changes);
+                    }
                 },
                 _ = events.closed() => break,
             }
@@ -479,8 +535,23 @@ impl<B: Backend> Engine<B> {
                 self.show_requests(events);
             }
             CliEvent::Commands(list) => {
-                self.harness_commands.insert(from, list.clone());
-                events.push(Event::Commands { from, list });
+                let info = {
+                    let room = self.room.lock().expect("room mutex poisoned");
+                    room.participants.iter().find(|ai| ai.id == from).map(|ai| {
+                        (
+                            ai.company,
+                            ai.session_dir
+                                .clone()
+                                .unwrap_or_else(|| self.workdir.clone()),
+                        )
+                    })
+                };
+                if let Some((company, workdir)) = info {
+                    self.record_harness_commands(from, company, &workdir, list, events);
+                } else {
+                    self.harness_commands.insert(from, list.clone());
+                    events.push(Event::Commands { from, list });
+                }
             }
             event if running.is_chat => running.progress(from, event, events),
             _ => {}
@@ -596,7 +667,10 @@ impl<B: Backend> Engine<B> {
     async fn user_input(&mut self, line: &str, attachments: Vec<PathBuf>, events: &mut Vec<Event>) {
         let (tags, text, purpose) = match parse_input(line) {
             Input::Message { tags, text } => (tags, text, Purpose::Chat),
-            Input::Passthrough { tags, text } => (tags, text, Purpose::Passthrough),
+            Input::Passthrough { tags, text, raw } => {
+                self.handle_harness_command(tags, text, raw, attachments, events);
+                return;
+            }
             Input::Command { name, args, .. } => {
                 if name == "/export" && !attachments.is_empty() {
                     self.notice(
@@ -609,26 +683,33 @@ impl<B: Backend> Engine<B> {
                 return;
             }
             Input::UnknownCommand(_) => {
-                let mut room = self.room.lock().expect("room mutex poisoned");
-                match room.participants.as_slice() {
-                    [] => Self::record_notice(&mut room, events, "아직 없는 명령".into()),
-                    [ai] => {
-                        let to = ai.id;
-                        drop(room);
-                        self.send_to_all(
-                            vec![to],
-                            line.trim_start().to_owned(),
-                            Purpose::Passthrough,
-                            attachments,
-                            events,
-                        );
+                let single = {
+                    let mut room = self.room.lock().expect("room mutex poisoned");
+                    match room.participants.as_slice() {
+                        [] => {
+                            Self::record_notice(&mut room, events, "아직 없는 명령".into());
+                            None
+                        }
+                        [ai] => Some(ai.name.clone()),
+                        _ => {
+                            Self::record_notice(
+                                &mut room,
+                                events,
+                                "perch 명령이 아닙니다. @이름 /명령 또는 //명령으로 하네스에 보내세요"
+                                    .into(),
+                            );
+                            None
+                        }
                     }
-                    _ => Self::record_notice(
-                        &mut room,
+                };
+                if let Some(name) = single {
+                    self.handle_harness_command(
+                        vec![name],
+                        line.trim_start().to_owned(),
+                        false,
+                        attachments,
                         events,
-                        "perch 명령이 아닙니다. @이름 /명령 또는 //명령으로 하네스에 보내세요"
-                            .into(),
-                    ),
+                    );
                 }
                 return;
             }
@@ -636,6 +717,275 @@ impl<B: Backend> Engine<B> {
         };
 
         self.send_user_input(tags, text, purpose, attachments, events);
+    }
+
+    pub(super) fn load_cached_commands(
+        &mut self,
+        id: u32,
+        company: Company,
+        workdir: &Path,
+        events: &mut Vec<Event>,
+    ) {
+        let cached = self.store.load_commands(workdir, company).unwrap_or_default();
+        let merged = cli::merge_commands(company, &cached);
+        if merged.is_empty() {
+            self.harness_commands.remove(&id);
+            events.push(Event::Commands {
+                from: id,
+                list: Vec::new(),
+            });
+        } else {
+            self.harness_commands.insert(id, merged.clone());
+            events.push(Event::Commands {
+                from: id,
+                list: merged,
+            });
+        }
+    }
+
+    pub(super) fn warm_participant_commands(
+        &mut self,
+        from: u32,
+        company: Company,
+        workdir: PathBuf,
+        session_id: Option<String>,
+    ) {
+        if !self.commands_warming.insert(from) {
+            return;
+        }
+        let backend = self.backend.clone();
+        let tasks = self.tasks.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                result = backend.commands(company, workdir.clone(), session_id) => {
+                    let _ = tasks.send(TaskMsg::CommandsLoaded {
+                        from,
+                        company,
+                        workdir,
+                        result,
+                    });
+                }
+                _ = tasks.closed() => {}
+            }
+        });
+    }
+
+    fn record_harness_commands(
+        &mut self,
+        from: u32,
+        company: Company,
+        workdir: &Path,
+        protocol: Vec<HarnessCommand>,
+        events: &mut Vec<Event>,
+    ) {
+        let _ = self.store.save_commands(workdir, company, &protocol);
+        let merged = cli::merge_commands(company, &protocol);
+        self.harness_commands.insert(from, merged.clone());
+        events.push(Event::Commands {
+            from,
+            list: merged,
+        });
+    }
+
+    fn finish_commands_loaded(
+        &mut self,
+        from: u32,
+        company: Company,
+        workdir: &Path,
+        result: Result<Option<Vec<HarnessCommand>>, CliError>,
+        events: &mut Vec<Event>,
+    ) {
+        self.commands_warming.remove(&from);
+        let exists = self
+            .room
+            .lock()
+            .expect("room mutex poisoned")
+            .participants
+            .iter()
+            .any(|ai| ai.id == from);
+        if exists && let Ok(Some(list)) = result {
+            self.record_harness_commands(from, company, workdir, list, events);
+        }
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for mut pending in std::mem::take(&mut self.pending_commands) {
+            pending.waiting.remove(&from);
+            if pending.waiting.is_empty() {
+                ready.push(pending);
+            } else {
+                remaining.push(pending);
+            }
+        }
+        self.pending_commands = remaining;
+        for pending in ready {
+            self.finalize_harness_command(
+                pending.targets,
+                pending.text,
+                pending.attachments,
+                events,
+            );
+        }
+    }
+
+    fn participant_supports_command(&self, id: u32, cmd: &str) -> bool {
+        self.harness_commands.get(&id).is_some_and(|list| {
+            list.iter()
+                .any(|item| item.name.trim_start_matches('/') == cmd)
+        })
+    }
+
+    fn handle_harness_command(
+        &mut self,
+        tags: Vec<String>,
+        text: String,
+        raw: bool,
+        attachments: Vec<PathBuf>,
+        events: &mut Vec<Event>,
+    ) {
+        let targets = {
+            let mut room = self.room.lock().expect("room mutex poisoned");
+            let mut targets = Vec::new();
+            if tags.is_empty() {
+                targets.extend(room.participants.iter().map(|ai| ai.id));
+            } else {
+                for tag in tags {
+                    let Some(ai) = room.find_by_name(&tag) else {
+                        Self::record_notice(&mut room, events, format!("없는 참여자: {tag}"));
+                        return;
+                    };
+                    if !targets.contains(&ai.id) {
+                        targets.push(ai.id);
+                    }
+                }
+            }
+            if targets.is_empty() {
+                Self::record_notice(
+                    &mut room,
+                    events,
+                    "참여 AI가 없습니다. /add로 넣으세요".into(),
+                );
+                return;
+            }
+            targets
+        };
+
+        let Some(cmd_name) = cli::command_name(&text) else {
+            return;
+        };
+
+        if raw {
+            let unverified: Vec<String> = {
+                let room = self.room.lock().expect("room mutex poisoned");
+                targets
+                    .iter()
+                    .filter(|&&id| !self.participant_supports_command(id, cmd_name))
+                    .filter_map(|&id| room.name_of(id).map(str::to_owned))
+                    .collect()
+            };
+            if !unverified.is_empty() {
+                let mut room = self.room.lock().expect("room mutex poisoned");
+                Self::record_notice(
+                    &mut room,
+                    events,
+                    format!("{}에게 원문으로 전달됨 · 명령 실행 아님", unverified.join(", ")),
+                );
+            }
+            self.dispatch_passthrough(targets, text, attachments, events);
+            return;
+        }
+
+        let missing: Vec<_> = {
+            let room = self.room.lock().expect("room mutex poisoned");
+            targets
+                .iter()
+                .copied()
+                .filter(|&id| !self.participant_supports_command(id, cmd_name))
+                .filter_map(|id| {
+                    let ai = room.participants.iter().find(|ai| ai.id == id)?;
+                    Some((
+                        id,
+                        ai.company,
+                        ai.session_dir
+                            .clone()
+                            .unwrap_or_else(|| self.workdir.clone()),
+                        ai.session_id.clone(),
+                    ))
+                })
+                .collect()
+        };
+
+        if missing.is_empty() {
+            self.dispatch_passthrough(targets, text, attachments, events);
+            return;
+        }
+
+        let mut waiting = HashSet::new();
+        for (id, company, dir, session_id) in missing {
+            waiting.insert(id);
+            self.warm_participant_commands(id, company, dir, session_id);
+        }
+        self.pending_commands.push(PendingHarnessCommand {
+            targets,
+            text,
+            attachments,
+            waiting,
+        });
+    }
+
+    fn finalize_harness_command(
+        &mut self,
+        targets: Vec<u32>,
+        text: String,
+        attachments: Vec<PathBuf>,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(cmd_name) = cli::command_name(&text) else {
+            return;
+        };
+        let unsupported: Vec<(String, Company)> = {
+            let room = self.room.lock().expect("room mutex poisoned");
+            targets
+                .iter()
+                .filter(|&&id| !self.participant_supports_command(id, cmd_name))
+                .filter_map(|&id| {
+                    let ai = room.participants.iter().find(|ai| ai.id == id)?;
+                    Some((ai.name.clone(), ai.company))
+                })
+                .collect()
+        };
+        if !unsupported.is_empty() {
+            let mut room = self.room.lock().expect("room mutex poisoned");
+            for (name, company) in unsupported {
+                let notice = if cli::is_tui_only(company, cmd_name) {
+                    format!(
+                        "{name}: /{cmd_name}는 TUI 전용 명령입니다 · /attach @{name} 에서 사용하세요"
+                    )
+                } else {
+                    format!(
+                        "{name}: /{cmd_name}는 지원하지 않는 명령입니다 · 원문으로 보내려면 @{name} //{cmd_name}"
+                    )
+                };
+                Self::record_notice(&mut room, events, notice);
+            }
+            return;
+        }
+        self.dispatch_passthrough(targets, text, attachments, events);
+    }
+
+    fn dispatch_passthrough(
+        &mut self,
+        targets: Vec<u32>,
+        text: String,
+        attachments: Vec<PathBuf>,
+        events: &mut Vec<Event>,
+    ) {
+        if !attachments.is_empty() {
+            self.files
+                .lock()
+                .expect("room files mutex poisoned")
+                .keep_passthrough_attachments(&attachments);
+        }
+        self.send_to_all(targets, text, Purpose::Passthrough, attachments, events);
     }
 
     fn send_user_input(
@@ -1036,11 +1386,16 @@ impl<B: Backend> Engine<B> {
                 }
                 if !passthrough {
                     ai.guidance_pending = false;
-                } else if ai.session_id.is_none() && ai.company != Company::Anthropic {
+                } else if ai.session_id.is_none()
+                    && !reply.session_id.is_empty()
+                    && ai.company != Company::Anthropic
+                {
                     // The raw command started the session without guidance.
                     ai.guidance_pending = true;
                 }
-                ai.session_id = Some(reply.session_id);
+                if !reply.session_id.is_empty() {
+                    ai.session_id = Some(reply.session_id);
+                }
                 if prompt
                     .guidance_concise
                     .is_some_and(|sent| sent != ai.concise)

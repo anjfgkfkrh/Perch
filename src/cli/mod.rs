@@ -15,6 +15,7 @@ use crate::config::{CLAUDE_MODELS, CODEX_MODELS, Company};
 mod agy;
 mod claude;
 mod codex;
+pub mod commands;
 mod label;
 #[cfg(test)]
 mod real_tests;
@@ -147,11 +148,7 @@ impl PartialEq for Responder {
 
 impl Eq for Responder {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessCommand {
-    pub name: String,
-    pub description: String,
-}
+pub use commands::{HarnessCommand, builtin_commands, command_name, is_tui_only, merge_commands};
 
 #[derive(Default)]
 struct ToolEvents {
@@ -287,6 +284,17 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         company: Company,
     ) -> impl Future<Output = Result<Vec<String>, CliError>> + Send;
+
+    /// Fetch the live command/skill list for a harness in `workdir` without sending a chat turn.
+    fn commands(
+        &self,
+        company: Company,
+        workdir: PathBuf,
+        session_id: Option<String>,
+    ) -> impl Future<Output = Result<Option<Vec<HarnessCommand>>, CliError>> + Send {
+        let _ = (company, workdir, session_id);
+        std::future::ready(Ok(None))
+    }
 }
 
 #[derive(Default)]
@@ -330,6 +338,19 @@ impl Backend for CliBackend {
                 return self.google_models(agy::list_models).await;
             }
         })
+    }
+
+    async fn commands(
+        &self,
+        company: Company,
+        workdir: PathBuf,
+        _session_id: Option<String>,
+    ) -> Result<Option<Vec<HarnessCommand>>, CliError> {
+        match company {
+            Company::Anthropic => Ok(None),
+            Company::OpenAI => codex::list_commands(workdir).await,
+            Company::Google => agy::list_commands(workdir).await,
+        }
     }
 }
 

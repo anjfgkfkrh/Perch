@@ -63,6 +63,11 @@ impl Sessions {
         req: CliRequest,
         events: mpsc::UnboundedSender<CliEvent>,
     ) -> Result<CliReply, CliError> {
+        if let Some(name) = super::commands::command_name(&req.message)
+            && let Some(subargs) = super::commands::agy_subcommand(name)
+        {
+            return run_subcommand(subargs, &req.workdir, req.session_id).await;
+        }
         self.send_with(req, events, |req| {
             LiveProcess::spawn(
                 cli_command(Company::Google),
@@ -875,6 +880,67 @@ pub(super) async fn list_models() -> Result<Vec<String>, CliError> {
     let transport =
         LiveProcess::spawn(cli_command(Company::Google), &["acp".to_owned()], &workdir)?;
     models_from_transport(transport, workdir).await
+}
+
+pub(super) async fn list_commands(workdir: PathBuf) -> Result<Option<Vec<HarnessCommand>>, CliError> {
+    let dir = absolute_workdir(&workdir)?;
+    let transport = LiveProcess::spawn(cli_command(Company::Google), &["acp".to_owned()], &dir)?;
+    commands_from_transport(transport, dir).await
+}
+
+async fn commands_from_transport(
+    transport: impl LineTransport,
+    workdir: PathBuf,
+) -> Result<Option<Vec<HarnessCommand>>, CliError> {
+    let mut live = Connection::initialize(transport, workdir).await?;
+    live.open_session(None).await?;
+    if live.commands.is_none() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while live.commands.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, live.read()).await {
+                Ok(Ok(message)) => {
+                    live.remember_commands(&message);
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+    Ok(live.commands)
+}
+
+async fn run_subcommand(
+    args: &[&str],
+    workdir: &Path,
+    session_id: Option<String>,
+) -> Result<CliReply, CliError> {
+    let dir = absolute_workdir(workdir)?;
+    let output = timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(cli_command(Company::Google))
+            .args(args)
+            .current_dir(&dir)
+            .output(),
+    )
+    .await
+    .map_err(|_| CliError::Timeout)?
+    .map_err(|_| CliError::Spawn)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(CliError::Failed(detail));
+    }
+    let text = if !stdout.is_empty() { stdout } else { stderr };
+    Ok(CliReply {
+        text,
+        session_id: session_id.unwrap_or_default(),
+        context_now: None,
+        context_max: None,
+    })
 }
 
 async fn models_from_transport(

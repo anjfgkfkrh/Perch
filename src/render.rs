@@ -208,12 +208,13 @@ fn render_user(
     let (body_width, header_width) = if boxed {
         (max_width - padding, max_width.saturating_sub(6))
     } else {
-        (max_width - padding, max_width)
+        (max_width - padding, max_width - padding)
     };
     let header = ellipsize(header, header_width);
     let mut rows: Vec<_> = wrap(body, body_width).into_iter().map(Line::raw).collect();
     let longest = rows.iter().map(Line::width).max().unwrap_or(0);
     let border = TextStyle::default().fg(theme.user.header);
+    let surface = TextStyle::default().bg(theme.user_surface);
     if boxed {
         let block_width = (longest + padding).max(header.width() + 6).min(max_width);
         let header_spans = if header.is_empty() {
@@ -221,32 +222,36 @@ fn render_user(
         } else {
             vec![Span::styled(header, border)]
         };
+        for row in &mut rows {
+            row.style = surface.patch(row.style);
+        }
         bordered(&header_spans, &mut rows, block_width, padding, border, true);
         indent_rows(&mut rows, width - block_width);
     } else {
-        let content_width = longest.max(header.width().saturating_sub(padding));
-        right_bar_rows(&mut rows, content_width, padding, border);
+        let content_width = longest.max(header.width().min(body_width));
+        let bar_style = border.patch(surface);
+        for row in &mut rows {
+            row.style = surface.patch(row.style);
+        }
+        right_bar_rows(&mut rows, content_width, padding, bar_style);
         let block_width = (content_width + padding).min(width);
-        indent_rows(&mut rows, width - block_width);
-        let rule = TextStyle::default()
-            .fg(theme.border)
-            .add_modifier(Modifier::DIM);
-        let header_line = if width >= header.width() + 4 {
-            let left = "─".repeat(width - header.width() - 3);
-            Line::from(vec![
-                Span::styled(left, rule),
-                Span::styled(format!(" {header} "), border.add_modifier(Modifier::BOLD)),
-                Span::styled("─", rule),
-            ])
-        } else {
-            let mut line = Line::styled(header, border.add_modifier(Modifier::BOLD));
-            let indent = width.saturating_sub(line.width());
-            if indent > 0 {
-                line.spans.insert(0, Span::raw(" ".repeat(indent)));
-            }
-            line
+        let header_style = border.add_modifier(Modifier::BOLD).patch(surface);
+        let header_fill = block_width.saturating_sub(header.width() + padding);
+        let suffix = match padding {
+            0 => "",
+            1 => PLAIN_RIGHT_BAR_NARROW,
+            _ => PLAIN_RIGHT_BAR,
         };
-        rows.insert(0, header_line);
+        let mut header_spans = Vec::new();
+        if header_fill > 0 {
+            header_spans.push(Span::styled(" ".repeat(header_fill), surface));
+        }
+        header_spans.push(Span::styled(header, header_style));
+        if !suffix.is_empty() {
+            header_spans.push(Span::styled(suffix, bar_style));
+        }
+        rows.insert(0, Line::from(header_spans));
+        indent_rows(&mut rows, width - block_width);
     }
     rows.push(Line::default());
     rows
@@ -501,7 +506,7 @@ fn bordered(
         }
         let remaining = inner - row.width();
         if remaining > 0 {
-            row.spans.push(Span::raw(" ".repeat(remaining)));
+            row.spans.push(Span::styled(" ".repeat(remaining), body_style));
         }
         row.spans.insert(0, Span::styled(left, border));
         row.spans.push(Span::styled(right, border));
@@ -529,7 +534,7 @@ fn right_bar_rows(
         }
         let remaining = content_width.saturating_sub(row.width());
         if remaining > 0 {
-            row.spans.push(Span::raw(" ".repeat(remaining)));
+            row.spans.push(Span::styled(" ".repeat(remaining), body_style));
         }
         row.spans.push(bar.clone());
     }
@@ -866,7 +871,7 @@ mod tests {
         assert_eq!(plain[2].to_string(), "abcdef ▐");
         assert_eq!(plain[3].width(), 0);
 
-        // Wider plain user header includes a full-width top rule.
+        // Plain user header has no top horizontal rule and uses mode-aware surface background.
         let wide_plain = render_message(
             &room,
             room.message_by_no(crate::room::MessageRef::User(no))
@@ -877,8 +882,32 @@ mod tests {
             &Arc::default(),
         );
         assert_eq!(wide_plain[0].width(), 30);
-        assert!(wide_plain[0].to_string().starts_with("───"));
-        assert!(wide_plain[0].to_string().ends_with(" #U1 나 ─"));
+        assert!(!wide_plain[0].to_string().contains('─'));
+        assert!(wide_plain[0].to_string().ends_with("#U1 나 ▐"));
+        let dark = Theme::builtin(crate::theme::Base::Dark);
+        let light = Theme::builtin(crate::theme::Base::Light);
+        assert_ne!(dark.user_surface, light.user_surface);
+        assert!(
+            wide_plain[1]
+                .spans
+                .iter()
+                .any(|span| span.style.bg == Some(dark.user_surface))
+        );
+        let light_plain = render_message(
+            &room,
+            room.message_by_no(crate::room::MessageRef::User(no))
+                .unwrap(),
+            Style::Plain,
+            30,
+            Tools::Off,
+            &Arc::new(light.clone()),
+        );
+        assert!(
+            light_plain[1]
+                .spans
+                .iter()
+                .any(|span| span.style.bg == Some(light.user_surface))
+        );
 
         for style in [Style::Box, Style::Plain] {
             let lines = render_message(

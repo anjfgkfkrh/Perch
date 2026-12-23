@@ -249,20 +249,46 @@ impl<T: LineTransport> Connection<T> {
             let _ = turn.events.send(CliEvent::Commands(commands.clone()));
         }
 
+        let (cmd_name, cmd_args) = parse_slash_command(&req.message);
+        if cmd_name == Some("mcp") {
+            let result = self.call("mcpServerStatus/list", json!({})).await?;
+            return Ok(Ok(CliReply {
+                text: format_mcp_status(&result),
+                session_id: self.thread_id.clone(),
+                context_now: None,
+                context_max: None,
+            }));
+        }
+        if cmd_name == Some("usage") {
+            let result = self.call("account/rateLimits/read", json!({})).await?;
+            return Ok(Ok(CliReply {
+                text: format_rate_limits(&result),
+                session_id: self.thread_id.clone(),
+                context_now: None,
+                context_max: None,
+            }));
+        }
+
         let compact = req.message == "/compact";
-        let method = if compact {
-            "thread/compact/start"
+        let review = cmd_name == Some("review");
+        let (method, params) = if compact {
+            ("thread/compact/start", json!({"threadId": self.thread_id}))
+        } else if review {
+            let target = if cmd_args.is_empty() {
+                json!({"type": "uncommittedChanges"})
+            } else {
+                json!({"type": "custom", "instructions": cmd_args})
+            };
+            (
+                "review/start",
+                json!({"threadId": self.thread_id, "target": target}),
+            )
         } else {
-            "turn/start"
-        };
-        let params = if compact {
-            json!({"threadId": self.thread_id})
-        } else {
-            self.turn_params(req)
+            ("turn/start", self.turn_params(req))
         };
         let start = self.call(method, params).await?;
         let mut id = start["turn"]["id"].as_str().map(str::to_owned);
-        if !compact && id.is_none() {
+        if !compact && !review && id.is_none() {
             return Err(CliError::Parse("turn.id 문자열이 없습니다".to_owned()));
         }
 
@@ -313,7 +339,7 @@ impl<T: LineTransport> Connection<T> {
             if params["threadId"] != self.thread_id {
                 continue;
             }
-            if method == "turn/started" && compact && id.is_none() {
+            if method == "turn/started" && (compact || review) && id.is_none() {
                 id = params["turn"]["id"].as_str().map(str::to_owned);
             }
             let Some(active) = id.as_deref() else {
@@ -876,6 +902,129 @@ async fn serve<T: LineTransport>(
         };
         let _ = turn.reply.send(result);
     }
+}
+
+pub(super) async fn list_commands(workdir: PathBuf) -> Result<Option<Vec<HarnessCommand>>, CliError> {
+    let transport = LiveProcess::spawn(
+        cli_command(Company::OpenAI),
+        &["app-server".to_owned()],
+        &workdir,
+    )?;
+    commands_from_transport(transport, workdir).await
+}
+
+async fn commands_from_transport(
+    transport: impl LineTransport,
+    workdir: PathBuf,
+) -> Result<Option<Vec<HarnessCommand>>, CliError> {
+    let mut live = Connection {
+        transport,
+        next_id: 0,
+        thread_id: String::new(),
+        workdir,
+        model: None,
+        permission_mode: None,
+        commands: None,
+        refresh_skills: false,
+    };
+    live.call(
+        "initialize",
+        json!({
+            "clientInfo": {"name": "perch", "version": env!("CARGO_PKG_VERSION")},
+        }),
+    )
+    .await?;
+    live.write(json!({"method": "initialized"})).await?;
+    live.list_skills().await
+}
+
+fn parse_slash_command(message: &str) -> (Option<&str>, &str) {
+    let trimmed = message.trim();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return (None, "");
+    };
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() {
+        return (None, "");
+    }
+    (Some(name), rest[end..].trim())
+}
+
+fn format_mcp_status(result: &Value) -> String {
+    let servers = result["data"]
+        .as_array()
+        .or_else(|| result["servers"].as_array())
+        .or_else(|| result.as_array());
+    if let Some(servers) = servers {
+        if servers.is_empty() {
+            return "연결된 MCP 서버가 없습니다.".to_owned();
+        }
+        let lines: Vec<String> = servers
+            .iter()
+            .map(|server| {
+                let name = server["name"]
+                    .as_str()
+                    .or_else(|| server["serverName"].as_str())
+                    .unwrap_or("(이름 없음)");
+                let status = server["authStatus"]
+                    .as_str()
+                    .or_else(|| server["status"].as_str())
+                    .unwrap_or("unknown");
+                let tools = server["tools"]
+                    .as_array()
+                    .map(|list| format!(" · 도구 {}개", list.len()))
+                    .unwrap_or_default();
+                format!("- {name}: {status}{tools}")
+            })
+            .collect();
+        return lines.join("\n");
+    }
+    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+}
+
+fn format_rate_limits(result: &Value) -> String {
+    let mut lines = Vec::new();
+    let buckets = result["rateLimitsByLimitId"]
+        .as_object()
+        .map(|map| map.iter().collect::<Vec<_>>());
+    if let Some(buckets) = buckets
+        && !buckets.is_empty()
+    {
+        for (id, bucket) in buckets {
+            if let Some(summary) = format_limit_bucket(Some(id), bucket) {
+                lines.push(summary);
+            }
+        }
+    } else if let Some(primary) = result.get("rateLimits").or_else(|| result.as_object().map(|_| result))
+        && let Some(summary) = format_limit_bucket(None, primary)
+    {
+        lines.push(summary);
+    }
+    if lines.is_empty() {
+        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_limit_bucket(label: Option<&str>, bucket: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for (key, title) in [("primary", "기본"), ("secondary", "보조")] {
+        let Some(window) = bucket.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        if let Some(used) = window["usedPercent"].as_f64() {
+            parts.push(format!("{title} {used:.0}% 사용"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(match label {
+        Some(name) => format!("- {name}: {}", parts.join(" · ")),
+        None => format!("- {}", parts.join(" · ")),
+    })
 }
 
 #[cfg(test)]

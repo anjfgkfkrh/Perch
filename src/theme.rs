@@ -48,6 +48,7 @@ const fn rgb(value: u32) -> Color {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub user: Palette,
+    pub user_surface: Color,
     pub ai: [Palette; 3],
     pub code_background: Color,
     pub syntax: String,
@@ -66,6 +67,7 @@ impl Theme {
         match base {
             Base::Dark => Self {
                 user: Palette::new(0xe6c800, 0xfee500, 0x141414),
+                user_surface: rgb(0x2c2e33),
                 ai: [
                     Palette::new(0xe68c5a, 0x3e281e, 0xebebeb),
                     Palette::new(0x5ac88c, 0x1c3a2c, 0xebebeb),
@@ -84,6 +86,7 @@ impl Theme {
             },
             Base::Light => Self {
                 user: Palette::new(0xb48c00, 0xffec8c, 0x141414),
+                user_surface: rgb(0xe8eaee),
                 ai: [
                     Palette::new(0xbe5a28, 0xfae8dc, 0x1e1e1e),
                     Palette::new(0x1e8250, 0xdcf2e6, 0x1e1e1e),
@@ -171,6 +174,7 @@ impl PaletteFile {
 struct ThemeFile {
     base: Base,
     user: Option<PaletteFile>,
+    user_surface: Option<HexColor>,
     ai: Option<Vec<Option<PaletteFile>>>,
     code_background: Option<HexColor>,
     syntax: Option<String>,
@@ -199,6 +203,7 @@ fn load_file(path: &Path) -> Result<Theme> {
         }
     }
     for (target, color) in [
+        (&mut theme.user_surface, file.user_surface),
         (&mut theme.code_background, file.code_background),
         (&mut theme.inline_code, file.inline_code),
         (&mut theme.border, file.border),

@@ -212,7 +212,18 @@ impl Fixture {
     }
 
     async fn expect(&mut self, event: Event) {
-        assert_eq!(self.next_without_lifecycle().await, Some(event));
+        if matches!(event, Event::Commands { .. }) {
+            assert_eq!(self.next_without_lifecycle().await, Some(event));
+            return;
+        }
+        loop {
+            let next = self.next_without_lifecycle().await;
+            if matches!(next, Some(Event::Commands { .. })) {
+                continue;
+            }
+            assert_eq!(next, Some(event));
+            return;
+        }
     }
 
     async fn expect_exact(&mut self, event: Event) {
@@ -2088,14 +2099,15 @@ async fn commands_event_is_forwarded() {
         };
         events.clear();
         engine.progress(to, origin, event, &mut events);
+        let expected = crate::cli::merge_commands(Company::OpenAI, &list);
         assert_eq!(
             events,
             [Event::Commands {
                 from: 2,
-                list: list.clone()
+                list: expected.clone()
             }]
         );
-        assert_eq!(engine.harness_commands.get(&2), Some(&list));
+        assert_eq!(engine.harness_commands.get(&2), Some(&expected));
     }
 }
 
@@ -2227,8 +2239,9 @@ async fn google_model_check_does_not_block_the_loop() {
 #[tokio::test]
 async fn tag_slash_passes_through_raw() {
     let mut fixture = Fixture::new(two_ais());
-    fixture.input("@claude /compact   reason \nmore ").await;
-    fixture.expect(Event::Busy(vec![1])).await;
+    // OpenAI has built-in /compact; verify raw args are preserved.
+    fixture.input("@gpt /compact   reason \nmore ").await;
+    fixture.expect(Event::Busy(vec![2])).await;
     let call = fixture.call().await;
     assert_eq!(call.request.message, "/compact   reason \nmore ");
     call.answer("결과");
@@ -2243,6 +2256,11 @@ async fn tag_slash_passes_through_raw() {
 async fn double_slash_to_all() {
     let mut fixture = Fixture::new(two_ais());
     fixture.input("//compact  example").await;
+    fixture
+        .expect(Event::System(
+            "claude에게 원문으로 전달됨 · 명령 실행 아님".into(),
+        ))
+        .await;
     fixture.expect(Event::Busy(vec![1, 2])).await;
     for _ in 0..2 {
         let call = fixture.call().await;
@@ -2255,18 +2273,18 @@ async fn double_slash_to_all() {
 }
 
 #[tokio::test]
-async fn unknown_slash_with_one_participant_passes_through() {
+async fn unknown_slash_with_one_participant_is_blocked() {
     let mut room = Room::new("test");
     room.add_participant(Company::Anthropic, "opus", "high");
     let mut fixture = Fixture::new(room);
     fixture.input("/unknown   arg").await;
-    fixture.expect(Event::Busy(vec![1])).await;
-    let call = fixture.call().await;
-    assert_eq!(call.request.message, "/unknown   arg");
-    call.answer("");
     fixture
-        .expect(Event::System("claude /unknown 완료".into()))
+        .expect(Event::System(
+            "claude: /unknown는 지원하지 않는 명령입니다 · 원문으로 보내려면 @claude //unknown"
+                .into(),
+        ))
         .await;
+    assert!(fixture.calls.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -2287,6 +2305,11 @@ async fn passthrough_keeps_pending_notices() {
     room.participants[0].pending_notices = vec!["변경 알림".into(), "요약".into()];
     let mut fixture = Fixture::new(room);
     fixture.input("@claude //compact").await;
+    fixture
+        .expect(Event::System(
+            "claude에게 원문으로 전달됨 · 명령 실행 아님".into(),
+        ))
+        .await;
     fixture.expect(Event::Busy(vec![1])).await;
     let call = fixture.call().await;
     assert_eq!(call.request.message, "/compact");
@@ -2511,13 +2534,13 @@ async fn resume_tag_replaces_session_after_running_turn() {
         .unwrap();
     fixture.expect(Event::Message(3)).await;
     fixture
-        .expect(Event::Commands {
-            from: id,
-            list: Vec::new(),
-        })
+        .expect(Event::System("gpt 세션 불러옴: replaced".into()))
         .await;
     fixture
-        .expect(Event::System("gpt 세션 불러옴: replaced".into()))
+        .expect(Event::Commands {
+            from: id,
+            list: crate::cli::builtin_commands(Company::OpenAI),
+        })
         .await;
     assert_eq!(fixture.closed.recv().await.as_deref(), Some("original"));
     let second = fixture.call().await;
@@ -2598,7 +2621,12 @@ async fn imported_session_passthrough_stays_raw() {
         .await
         .unwrap();
     fixture.expect(Event::System("gpt 참여".into())).await;
-    fixture.input("@gpt /status").await;
+    fixture.input("@gpt //status").await;
+    fixture
+        .expect(Event::System(
+            "gpt에게 원문으로 전달됨 · 명령 실행 아님".into(),
+        ))
+        .await;
     let call = fixture.call().await;
     assert_eq!(call.request.message, "/status");
     call.answer("상태");
@@ -2613,7 +2641,7 @@ async fn imported_session_passthrough_stays_raw() {
 
 #[tokio::test]
 async fn new_session_gets_guidance_after_raw_first_turn() {
-    for (command, raw) in [("@gpt /status", "/status"), ("/compact @gpt", "/compact")] {
+    for (command, raw) in [("@gpt //status", "/status"), ("/compact @gpt", "/compact")] {
         let mut fixture = Fixture::new(two_ais());
         fixture.input(command).await;
         let call = fixture.call().await;
@@ -2636,6 +2664,11 @@ async fn new_room_saved_on_first_message() {
     fixture.input("/add codex gpt-6.3-astra max").await;
     fixture.expect(Event::System("gpt 참여".into())).await;
     fixture.input("//help").await;
+    fixture
+        .expect(Event::System(
+            "gpt에게 원문으로 전달됨 · 명령 실행 아님".into(),
+        ))
+        .await;
     fixture.expect(Event::Busy(vec![1])).await;
     fixture.call().await.answer("도움말");
     while fixture.events.recv().await.unwrap() != Event::Busy(vec![]) {}
@@ -2963,4 +2996,79 @@ async fn concise_tagged_changes_only_that_ai() {
     assert!(room.concise);
     assert!(!room.participants[0].concise);
     assert!(room.participants[1].concise);
+}
+
+#[tokio::test]
+async fn multi_target_harness_command_cancels_all_if_any_unsupported() {
+    let mut fixture = Fixture::new(two_ais());
+    // gpt supports /review (built-in RPC), claude does not have it in cache.
+    fixture.input("@claude @gpt /review").await;
+    fixture
+        .expect(Event::System(
+            "claude: /review는 지원하지 않는 명령입니다 · 원문으로 보내려면 @claude //review"
+                .into(),
+        ))
+        .await;
+    assert!(fixture.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tui_only_harness_command_suggests_attach() {
+    let mut fixture = Fixture::new(two_ais());
+    fixture.input("@gpt /status").await;
+    fixture
+        .expect(Event::System(
+            "gpt: /status는 TUI 전용 명령입니다 · /attach @gpt 에서 사용하세요".into(),
+        ))
+        .await;
+    assert!(fixture.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn cached_commands_allow_immediate_execution() {
+    let root = std::env::temp_dir().join(format!(
+        "perch-cmd-cache-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let launch = root.join("launch");
+    let store = Store::new(root.clone(), &launch);
+    store
+        .save_commands(
+            &launch,
+            Company::Anthropic,
+            &[HarnessCommand {
+                name: "custom-skill".into(),
+                description: "사용자 스킬".into(),
+            }],
+        )
+        .unwrap();
+    let room = two_ais();
+    store.save(&room).unwrap();
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let (closed_tx, _closed) = mpsc::unbounded_channel();
+    let (commands, mut events, _room) = Engine::spawn(
+        Arc::new(Fake {
+            calls: calls_tx,
+            closed: closed_tx,
+            google_checks: None,
+        }),
+        room,
+        store,
+        launch,
+    );
+    commands
+        .send(Cmd::UserInput("@claude /custom-skill arg".into(), Vec::new()))
+        .await
+        .unwrap();
+    let call = calls.recv().await.unwrap();
+    assert_eq!(call.request.message, "/custom-skill arg");
+    call.answer("실행됨");
+    while let Some(event) = events.recv().await {
+        if matches!(event, Event::Message(1)) {
+            break;
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
 }

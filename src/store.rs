@@ -12,6 +12,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
+    cli::HarnessCommand,
+    config::{self, Company},
     room::Room,
     settings::{Settings, Style},
 };
@@ -271,6 +273,27 @@ impl Store {
 
     pub(crate) fn save_history(&self, room: &str, entries: &[String]) -> Result<()> {
         write_json(&self.room_dir(room)?, "history.json", entries)
+    }
+
+    pub(crate) fn load_commands(
+        &self,
+        workdir: &Path,
+        company: Company,
+    ) -> Option<Vec<HarnessCommand>> {
+        let dir = self.root.join("commands").join(folder_key(workdir));
+        let file = format!("{}.json", config::cli_command(company));
+        read_json(&dir.join(file)).ok().flatten()
+    }
+
+    pub(crate) fn save_commands(
+        &self,
+        workdir: &Path,
+        company: Company,
+        commands: &[HarnessCommand],
+    ) -> Result<()> {
+        let dir = self.root.join("commands").join(folder_key(workdir));
+        let file = format!("{}.json", config::cli_command(company));
+        write_json(&dir, &file, commands)
     }
 
     pub fn themes_dir(&self) -> PathBuf {

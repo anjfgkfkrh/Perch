@@ -12,6 +12,7 @@ pub enum Input {
     Passthrough {
         tags: Vec<String>,
         text: String,
+        raw: bool,
     },
     Message {
         tags: Vec<String>,
@@ -61,6 +62,7 @@ pub fn parse_input(line: &str) -> Input {
             return Input::Passthrough {
                 tags,
                 text: remaining.to_owned(),
+                raw: false,
             };
         }
     }
@@ -78,6 +80,7 @@ fn harness_input(tags: Vec<String>, command: &str) -> Input {
         Input::Passthrough {
             tags,
             text: format!("/{command}"),
+            raw: true,
         }
     }
 }
