@@ -45,10 +45,36 @@ const fn rgb(value: u32) -> Color {
     Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectedTerminal {
+    pub base: Base,
+    pub background: Option<(u8, u8, u8)>,
+}
+
+impl DetectedTerminal {
+    pub const fn from_base(base: Base) -> Self {
+        Self {
+            base,
+            background: None,
+        }
+    }
+}
+
+/// Shift only the brightness of a detected terminal background RGB color:
+/// slightly brighter on dark terminals, slightly darker on light terminals.
+pub fn surface_from_background((r, g, b): (u8, u8, u8), base: Base) -> Color {
+    let shift = |channel: u8| match base {
+        Base::Dark => (f64::from(channel) + (255.0 - f64::from(channel)) * 0.08).round() as u8,
+        Base::Light => (f64::from(channel) * 0.96).round() as u8,
+    };
+    Color::Rgb(shift(r), shift(g), shift(b))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub user: Palette,
     pub user_surface: Color,
+    custom_user_surface: bool,
     pub ai: [Palette; 3],
     pub code_background: Color,
     pub syntax: String,
@@ -68,6 +94,7 @@ impl Theme {
             Base::Dark => Self {
                 user: Palette::new(0xe6c800, 0xfee500, 0x141414),
                 user_surface: rgb(0x2c2e33),
+                custom_user_surface: false,
                 ai: [
                     Palette::new(0xe68c5a, 0x3e281e, 0xebebeb),
                     Palette::new(0x5ac88c, 0x1c3a2c, 0xebebeb),
@@ -87,6 +114,7 @@ impl Theme {
             Base::Light => Self {
                 user: Palette::new(0xb48c00, 0xffec8c, 0x141414),
                 user_surface: rgb(0xe8eaee),
+                custom_user_surface: false,
                 ai: [
                     Palette::new(0xbe5a28, 0xfae8dc, 0x1e1e1e),
                     Palette::new(0x1e8250, 0xdcf2e6, 0x1e1e1e),
@@ -104,6 +132,15 @@ impl Theme {
                 selection: rgb(0xc8d8f0),
             },
         }
+    }
+
+    pub fn with_terminal_background(mut self, detected: DetectedTerminal) -> Self {
+        if !self.custom_user_surface
+            && let Some(bg) = detected.background
+        {
+            self.user_surface = surface_from_background(bg, detected.base);
+        }
+        self
     }
 
     pub fn syntax_theme(&self) -> &'static syntect::highlighting::Theme {
@@ -202,8 +239,11 @@ fn load_file(path: &Path) -> Result<Theme> {
             }
         }
     }
+    if let Some(color) = file.user_surface {
+        theme.user_surface = color.parse()?;
+        theme.custom_user_surface = true;
+    }
     for (target, color) in [
-        (&mut theme.user_surface, file.user_surface),
         (&mut theme.code_background, file.code_background),
         (&mut theme.inline_code, file.inline_code),
         (&mut theme.border, file.border),

@@ -522,8 +522,8 @@ mod tests {
             &theme,
         );
         history.replace(user_rows, Vec::new());
-        history.select(1, 0, 10, true);
-        history.select(2, 39, 10, false);
+        history.select(2, 0, 10, true);
+        history.select(3, 39, 10, false);
         assert_eq!(
             history.finish_selection(40).as_deref(),
             Some("사용자 질문\n둘째 줄")

@@ -75,10 +75,10 @@ async fn run_room(
     workdir: PathBuf,
     screen: &mut Screen,
     keys: &mut Keys,
-    detected: crate::theme::Base,
+    detected: crate::theme::DetectedTerminal,
 ) -> Result<()> {
     let settings = store.load_settings();
-    let theme_name = crate::theme::selected_name(&settings.theme, detected);
+    let theme_name = crate::theme::selected_name(&settings.theme, detected.base);
     screen.theme = crate::theme::load(&store.themes_dir(), theme_name)
         .ok()
         .flatten()
@@ -86,9 +86,10 @@ async fn run_room(
             crate::theme::Theme::builtin(match theme_name {
                 "dark" => crate::theme::Base::Dark,
                 "light" => crate::theme::Base::Light,
-                _ => detected,
+                _ => detected.base,
             })
         })
+        .with_terminal_background(detected)
         .into();
     let mut start = start;
     // The room `/resume` left, so ESC on the room list goes back to it.
@@ -136,7 +137,7 @@ async fn run_chat(
     workdir: &Path,
     screen: &mut Screen,
     keys: &mut Keys,
-    detected: crate::theme::Base,
+    detected: crate::theme::DetectedTerminal,
 ) -> Result<Option<(Room, bool)>> {
     let settings = store.load_settings();
     let displayed_through = room.messages.len();

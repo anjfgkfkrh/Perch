@@ -1,14 +1,15 @@
-use crate::theme::Base;
+use crate::theme::{Base, DetectedTerminal};
 
-pub(super) fn detect() -> Base {
+pub(super) fn detect() -> DetectedTerminal {
     query_background()
         .or_else(|| {
             std::env::var("COLORFGBG")
                 .ok()
                 .as_deref()
                 .and_then(colorfgbg)
+                .map(DetectedTerminal::from_base)
         })
-        .unwrap_or(Base::Dark)
+        .unwrap_or_else(|| DetectedTerminal::from_base(Base::Dark))
 }
 
 fn colorfgbg(value: &str) -> Option<Base> {
@@ -20,7 +21,7 @@ fn colorfgbg(value: &str) -> Option<Base> {
 }
 
 #[cfg(any(unix, test))]
-fn osc11_reply(response: &[u8]) -> Option<Base> {
+fn osc11_reply(response: &[u8]) -> Option<DetectedTerminal> {
     let text = std::str::from_utf8(response).ok()?;
     let (_, rest) = text.rsplit_once("\x1b]11;rgb:")?;
     let end = rest
@@ -30,26 +31,36 @@ fn osc11_reply(response: &[u8]) -> Option<Base> {
         .min()?;
     let color = &rest[..end];
     let [red, green, blue] = color.split('/').collect::<Vec<_>>().try_into().ok()?;
-    let linear = |component: &str| {
+    let normalized = |component: &str| {
         if component.is_empty()
             || component.len() > 4
             || !component.bytes().all(|ch| ch.is_ascii_hexdigit())
         {
             return None;
         }
-        let value = f64::from(u16::from_str_radix(component, 16).ok()?)
-            / f64::from((1_u32 << (4 * component.len())) - 1);
-        Some(if value <= 0.04045 {
+        Some(
+            f64::from(u16::from_str_radix(component, 16).ok()?)
+                / f64::from((1_u32 << (4 * component.len())) - 1),
+        )
+    };
+    let (rn, gn, bn) = (normalized(red)?, normalized(green)?, normalized(blue)?);
+    let linear = |value: f64| {
+        if value <= 0.04045 {
             value / 12.92
         } else {
             ((value + 0.055) / 1.055).powf(2.4)
-        })
+        }
     };
-    let luminance = 0.2126 * linear(red)? + 0.7152 * linear(green)? + 0.0722 * linear(blue)?;
-    Some(if luminance < 0.5 {
+    let luminance = 0.2126 * linear(rn) + 0.7152 * linear(gn) + 0.0722 * linear(bn);
+    let base = if luminance < 0.5 {
         Base::Dark
     } else {
         Base::Light
+    };
+    let to_u8 = |v: f64| (v * 255.0).round() as u8;
+    Some(DetectedTerminal {
+        base,
+        background: Some((to_u8(rn), to_u8(gn), to_u8(bn))),
     })
 }
 
@@ -65,7 +76,7 @@ fn has_da1_reply(response: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn query_background() -> Option<Base> {
+fn query_background() -> Option<DetectedTerminal> {
     use std::time::{Duration, Instant};
 
     let mut tty = super::tty::Tty::open().ok()?;
@@ -97,7 +108,7 @@ fn query_background() -> Option<Base> {
 }
 
 #[cfg(not(unix))]
-fn query_background() -> Option<Base> {
+fn query_background() -> Option<DetectedTerminal> {
     None
 }
 
@@ -109,15 +120,24 @@ mod tests {
     fn osc11_reply_luminance() {
         assert_eq!(
             osc11_reply(b"\x1b]11;rgb:1111/2222/3333\x07"),
-            Some(Base::Dark)
+            Some(DetectedTerminal {
+                base: Base::Dark,
+                background: Some((0x11, 0x22, 0x33)),
+            })
         );
         assert_eq!(
             osc11_reply(b"\x1b]11;rgb:eeee/dddd/ffff\x1b\\"),
-            Some(Base::Light)
+            Some(DetectedTerminal {
+                base: Base::Light,
+                background: Some((0xee, 0xdd, 0xff)),
+            })
         );
         assert_eq!(
             osc11_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\\x1b[?62;c"),
-            Some(Base::Light)
+            Some(DetectedTerminal {
+                base: Base::Light,
+                background: Some((0xd8, 0xd1, 0xb7)),
+            })
         );
         assert!(has_da1_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\\x1b[?62;c"));
         assert!(!has_da1_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\"));

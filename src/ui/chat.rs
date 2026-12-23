@@ -30,7 +30,7 @@ use crate::{
     room::{Message, MessageKind, Participant, Room, ToolKind, ToolLine},
     settings::{Settings, Style, Tools},
     store::{SharedRoomFiles, Store},
-    theme::{self, Base, Theme},
+    theme::{self, DetectedTerminal, Theme},
 };
 
 use super::{
@@ -77,7 +77,7 @@ pub(super) struct Chat {
     store: Store,
     settings: Settings,
     theme: Arc<Theme>,
-    detected_theme: Base,
+    detected_theme: DetectedTerminal,
     displayed_through: usize,
     /// Messages up to this number were wiped from the screen by `/clear`.
     hidden_through: usize,
@@ -426,7 +426,7 @@ impl Chat {
         model_updates: mpsc::Sender<(Company, ModelList)>,
         store: Store,
         settings: Settings,
-        detected_theme: Base,
+        detected_theme: DetectedTerminal,
         theme: Arc<Theme>,
     ) -> Self {
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -1256,7 +1256,7 @@ impl Chat {
             }
         } else {
             let current = if self.settings.theme == "auto" {
-                format!("auto ({})", self.detected_theme.name())
+                format!("auto ({})", self.detected_theme.base.name())
             } else {
                 self.settings.theme.clone()
             };
@@ -1272,7 +1272,7 @@ impl Chat {
     }
 
     fn apply_theme(&mut self, name: &str) -> Result<bool> {
-        let selected = theme::selected_name(name, self.detected_theme);
+        let selected = theme::selected_name(name, self.detected_theme.base);
         let Some(theme) = theme::load(&self.store.themes_dir(), selected)? else {
             return Ok(false);
         };
@@ -1282,7 +1282,7 @@ impl Chat {
         };
         self.store.save_settings(&settings)?;
         self.settings = settings;
-        self.theme = theme.into();
+        self.theme = theme.with_terminal_background(self.detected_theme).into();
         Ok(true)
     }
 
@@ -1424,7 +1424,7 @@ mod tests {
             settings: Settings::default(),
             store,
             theme: Arc::default(),
-            detected_theme: Base::Dark,
+            detected_theme: DetectedTerminal::from_base(theme::Base::Dark),
             displayed_through: 0,
             hidden_through: 0,
             input: InputLine::default(),
@@ -1907,7 +1907,7 @@ mod tests {
         let mut chat = chat(Room::new("방"), store.store());
         chat.settings.tools = Tools::All;
         assert!(chat.apply_theme("light").unwrap());
-        assert_eq!(*chat.theme, Theme::builtin(Base::Light));
+        assert_eq!(*chat.theme, Theme::builtin(theme::Base::Light));
         assert_eq!(store.0.load_settings().theme, "light");
         assert_eq!(store.0.load_settings().tools, Tools::All);
     }
