@@ -213,7 +213,7 @@ async fn run_chat(
                         resize_at = Some(Instant::now() + Duration::from_millis(100));
                     }
                     TerminalEvent::Mouse(mouse) => {
-                        if let Some(text) = screen.mouse(mouse) {
+                        if let Some(text) = chat.mouse(screen, mouse) {
                             chat.copy_selection(screen, &text)?;
                         }
                     }

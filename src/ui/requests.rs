@@ -264,6 +264,7 @@ impl Requests {
                 ),
                 "",
                 input,
+                theme.selection,
             );
         }
         let overflowing = state.max_scroll > 0;

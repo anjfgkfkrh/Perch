@@ -6,6 +6,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub struct InputLine {
     text: String,
     cursor: usize,
+    selection: Option<usize>,
     first_visible: usize,
     prefilled: bool,
     first_row: usize,
@@ -24,6 +25,7 @@ enum TokenContent {
 
 pub struct InputRows<'a> {
     pub lines: Vec<&'a str>,
+    pub ranges: Vec<Range<usize>>,
     pub first_row: usize,
     pub cursor_row: u16,
     pub cursor_column: u16,
@@ -32,6 +34,82 @@ pub struct InputRows<'a> {
 impl InputLine {
     pub fn contents(&self) -> (&str, usize) {
         (&self.text, self.cursor)
+    }
+
+    pub fn selected_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection?;
+        (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selected_range().map(|range| &self.text[range])
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn set_cursor_at(&mut self, row: usize, column: usize, select: bool) {
+        let cursor_row = self.text[..self.cursor]
+            .bytes()
+            .filter(|&byte| byte == b'\n')
+            .count();
+        let target_row = (self.first_row + row).min(self.line_count().saturating_sub(1));
+        let (line_start, line_end) = self.line_bounds(target_row);
+        let slice_start = if target_row == cursor_row {
+            self.first_visible.clamp(line_start, line_end)
+        } else {
+            line_start
+        };
+        let mut col = 0;
+        let mut offset = line_end;
+        for (idx, ch) in self.text[slice_start..line_end].char_indices() {
+            let width = ch.width().unwrap_or(0);
+            if column < col + width.div_ceil(2) {
+                offset = slice_start + idx;
+                break;
+            }
+            col += width;
+            if column < col {
+                offset = slice_start + idx + ch.len_utf8();
+                break;
+            }
+        }
+        if let Some(token) = self
+            .tokens
+            .iter()
+            .find(|token| token.range.start < offset && offset < token.range.end)
+        {
+            offset = if select && self.selection.is_some_and(|anchor| offset > anchor) {
+                token.range.end
+            } else {
+                token.range.start
+            };
+        }
+        if select {
+            if self.selection.is_none() {
+                self.selection = Some(self.cursor);
+            }
+            self.cursor = offset;
+        } else {
+            self.selection = Some(offset);
+            self.cursor = offset;
+        }
+        if target_row != cursor_row {
+            self.first_visible = line_start;
+        }
+    }
+
+    fn line_bounds(&self, row: usize) -> (usize, usize) {
+        let mut start = 0;
+        for (index, part) in self.text.split('\n').enumerate() {
+            let end = start + part.len();
+            if index == row {
+                return (start, end);
+            }
+            start = end + 1;
+        }
+        (self.text.len(), self.text.len())
     }
 
     pub(super) fn has_draft(&self) -> bool {
@@ -69,13 +147,15 @@ impl InputLine {
             token.range.end = token.range.end - range.len() + value.len();
         }
         self.prefilled = false;
+        self.selection = None;
         self.text.replace_range(range.clone(), value);
         self.cursor = range.start + value.len();
         self.first_visible = self.first_visible.min(range.start);
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        self.edit_range(self.cursor..self.cursor, text);
+        let range = self.selected_range().unwrap_or(self.cursor..self.cursor);
+        self.edit_range(range, text);
     }
 
     pub fn insert(&mut self, ch: char) {
@@ -119,6 +199,7 @@ impl InputLine {
     }
 
     pub fn left(&mut self) {
+        self.selection = None;
         if let Some(token) = self
             .tokens
             .iter()
@@ -135,6 +216,7 @@ impl InputLine {
     }
 
     pub fn right(&mut self) {
+        self.selection = None;
         if let Some(token) = self
             .tokens
             .iter()
@@ -151,22 +233,28 @@ impl InputLine {
     }
 
     pub fn backspace(&mut self) {
-        if let Some(ch) = self.text[..self.cursor].chars().next_back() {
+        if let Some(range) = self.selected_range() {
+            self.edit_range(range, "");
+        } else if let Some(ch) = self.text[..self.cursor].chars().next_back() {
             self.edit_range(self.cursor - ch.len_utf8()..self.cursor, "");
         }
     }
 
     pub fn delete(&mut self) {
-        if let Some(ch) = self.text[self.cursor..].chars().next() {
+        if let Some(range) = self.selected_range() {
+            self.edit_range(range, "");
+        } else if let Some(ch) = self.text[self.cursor..].chars().next() {
             self.edit_range(self.cursor..self.cursor + ch.len_utf8(), "");
         }
     }
 
     pub fn home(&mut self) {
+        self.selection = None;
         self.cursor = self.line_start();
     }
 
     pub fn end(&mut self) {
+        self.selection = None;
         self.cursor = self.line_end();
     }
 
@@ -191,6 +279,7 @@ impl InputLine {
     }
 
     pub fn move_line(&mut self, down: bool) -> bool {
+        self.selection = None;
         let start = self.line_start();
         let target = if down {
             let end = self.line_end();
@@ -247,12 +336,25 @@ impl InputLine {
         } else {
             self.first_visible
         };
-        let mut lines: Vec<_> = self.text.split('\n').skip(first_row).take(height).collect();
-        if let Some(line) = lines.get_mut(cursor_row - first_row) {
-            *line = &self.text[visible_start.max(cursor_start)..cursor_end];
+        let mut lines = Vec::new();
+        let mut ranges = Vec::new();
+        let mut offset = 0;
+        for (index, part) in self.text.split('\n').enumerate() {
+            let end = offset + part.len();
+            if index >= first_row && lines.len() < height {
+                let start = if index == cursor_row {
+                    visible_start.max(cursor_start)
+                } else {
+                    offset
+                };
+                lines.push(&self.text[start..end]);
+                ranges.push(start..end);
+            }
+            offset = end + 1;
         }
         InputRows {
             lines,
+            ranges,
             first_row,
             cursor_row: (cursor_row - first_row) as u16,
             cursor_column,
@@ -375,5 +477,35 @@ mod tests {
         assert_eq!(input.visible(4), ("한글ab", 0));
         input.end();
         assert_eq!(input.visible(1), ("", 0));
+    }
+
+    #[test]
+    fn mouse_click_and_drag_select_and_replace_text() {
+        let mut input = InputLine::default();
+        input.replace("한글 abc\n둘째 줄".into());
+        let _ = input.visible_rows(20, 4);
+
+        // Drag across "한글 ab" on row 0 (한=0..2, 글=2..4, ' '=4, a=5, b=6).
+        input.set_cursor_at(0, 0, false);
+        input.set_cursor_at(0, 7, true);
+        assert_eq!(input.selected_text(), Some("한글 ab"));
+
+        // Dragging across lines selects multiline text.
+        input.set_cursor_at(0, 5, false);
+        input.set_cursor_at(1, 4, true);
+        assert_eq!(input.selected_text(), Some("abc\n둘째"));
+
+        // Typing replaces the selected range.
+        input.insert_text("XYZ");
+        assert_eq!(input.selected_text(), None);
+        assert_eq!(input.contents().0, "한글 XYZ 줄");
+        let _ = input.visible_rows(20, 4);
+
+        // Drag + Backspace deletes the selected range.
+        input.set_cursor_at(0, 5, false);
+        input.set_cursor_at(0, 8, true);
+        assert_eq!(input.selected_text(), Some("XYZ"));
+        input.backspace();
+        assert_eq!(input.contents().0, "한글  줄");
     }
 }

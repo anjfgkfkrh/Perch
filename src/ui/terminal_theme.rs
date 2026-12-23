@@ -22,10 +22,13 @@ fn colorfgbg(value: &str) -> Option<Base> {
 #[cfg(any(unix, test))]
 fn osc11_reply(response: &[u8]) -> Option<Base> {
     let text = std::str::from_utf8(response).ok()?;
-    let (_, color) = text.rsplit_once("\x1b]11;rgb:")?;
-    let color = color
-        .strip_suffix('\x07')
-        .or_else(|| color.strip_suffix("\x1b\\"))?;
+    let (_, rest) = text.rsplit_once("\x1b]11;rgb:")?;
+    let end = rest
+        .find('\x07')
+        .into_iter()
+        .chain(rest.find("\x1b\\"))
+        .min()?;
+    let color = &rest[..end];
     let [red, green, blue] = color.split('/').collect::<Vec<_>>().try_into().ok()?;
     let linear = |component: &str| {
         if component.is_empty()
@@ -50,27 +53,47 @@ fn osc11_reply(response: &[u8]) -> Option<Base> {
     })
 }
 
+#[cfg(any(unix, test))]
+fn has_da1_reply(response: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(response) else {
+        return false;
+    };
+    let Some((_, rest)) = text.rsplit_once("\x1b[?") else {
+        return false;
+    };
+    rest.bytes().any(|byte| byte == b'c')
+}
+
 #[cfg(unix)]
 fn query_background() -> Option<Base> {
     use std::time::{Duration, Instant};
 
     let mut tty = super::tty::Tty::open().ok()?;
-    tty.send(b"\x1b]11;?\x07").ok()?;
-    let deadline = Instant::now() + Duration::from_millis(200);
-    let mut response = Vec::with_capacity(64);
-    let mut byte = [0];
-    while tty.read(deadline, &mut byte).ok()? != 0 {
-        if response.len() >= 64 {
-            response.remove(0);
+    // Pair OSC 11 with DA1 so we drain the full reply cleanly without stalling unsupported terminals.
+    tty.send(b"\x1b]11;?\x07\x1b[c").ok()?;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut response = Vec::with_capacity(256);
+    let mut chunk = [0; 64];
+    let mut detected = None;
+    while response.len() < 512 {
+        let read_deadline = if detected.is_some() {
+            deadline.min(Instant::now() + Duration::from_millis(30))
+        } else {
+            deadline
+        };
+        let count = tty.read(read_deadline, &mut chunk).ok()?;
+        if count == 0 {
+            break;
         }
-        response.push(byte[0]);
-        if (byte[0] == b'\x07' || response.ends_with(b"\x1b\\"))
-            && let Some(base) = osc11_reply(&response)
-        {
-            return Some(base);
+        response.extend_from_slice(&chunk[..count]);
+        if detected.is_none() {
+            detected = osc11_reply(&response);
+        }
+        if has_da1_reply(&response) {
+            break;
         }
     }
-    None
+    detected
 }
 
 #[cfg(not(unix))]
@@ -92,6 +115,12 @@ mod tests {
             osc11_reply(b"\x1b]11;rgb:eeee/dddd/ffff\x1b\\"),
             Some(Base::Light)
         );
+        assert_eq!(
+            osc11_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\\x1b[?62;c"),
+            Some(Base::Light)
+        );
+        assert!(has_da1_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\\x1b[?62;c"));
+        assert!(!has_da1_reply(b"\x1b]11;rgb:d8d8/d1d1/b7b7\x1b\\"));
         assert_eq!(osc11_reply(b"\x1b]11;rgb:ffff/nope/ffff\x07"), None);
     }
 

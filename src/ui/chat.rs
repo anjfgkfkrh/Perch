@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ratatui::{
     Frame,
-    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     layout::Rect,
     text::{Line, Span},
     widgets::{ListState, Paragraph},
@@ -80,6 +82,8 @@ pub(super) struct Chat {
     /// Messages up to this number were wiped from the screen by `/clear`.
     hidden_through: usize,
     input: InputLine,
+    input_area: Rect,
+    input_dragging: bool,
     history: History,
     completion: Completion,
     add_picker: Option<AddPicker>,
@@ -294,6 +298,24 @@ impl Completion {
     }
 }
 
+fn clamp_input_point(area: Rect, row: u16, column: u16) -> (usize, usize) {
+    if row < area.y {
+        return (0, 0);
+    }
+    if row >= area.bottom() {
+        return (usize::from(area.height.saturating_sub(1)), usize::MAX);
+    }
+    let r = usize::from(row - area.y);
+    let c = if column < area.x {
+        0
+    } else if column >= area.right() {
+        usize::MAX
+    } else {
+        usize::from(column - area.x)
+    };
+    (r, c)
+}
+
 fn move_selection(selection: &mut ListState, len: usize, down: bool) {
     let Some(last) = len.checked_sub(1) else {
         return;
@@ -435,6 +457,8 @@ impl Chat {
             displayed_through,
             hidden_through: 0,
             input: InputLine::default(),
+            input_area: Rect::default(),
+            input_dragging: false,
             history,
             completion: Completion::default(),
             add_picker: None,
@@ -494,6 +518,7 @@ impl Chat {
             }
             self.completion.choices.clear();
             self.completion.notice = None;
+            self.input_area = Rect::default();
             if let Some(picker) = &self.add_picker {
                 let height = picker.draw(frame, area, &mut self.models, &room, &self.theme);
                 let mut footer = Line::styled(
@@ -543,10 +568,57 @@ impl Chat {
                     &self.theme,
                     self.copy_notice_title(),
                 );
-                screen::draw_input(frame, input_area, "> ", &mut self.input);
+                self.input_area = screen::draw_input(
+                    frame,
+                    input_area,
+                    "> ",
+                    &mut self.input,
+                    self.theme.selection,
+                );
             }
             Rect::new(area.x, area.y, area.width, available_rows - menu_rows)
         })
+    }
+
+    pub(super) fn mouse(&mut self, screen: &mut Screen, mouse: MouseEvent) -> Option<String> {
+        let area = self.input_area;
+        let has_input =
+            area.width > 0 && area.height > 0 && !self.card_open() && self.add_picker.is_none();
+        let in_input = has_input && area.contains((mouse.column, mouse.row).into());
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if in_input => {
+                self.input_dragging = true;
+                self.input.set_cursor_at(
+                    usize::from(mouse.row - area.y),
+                    usize::from(mouse.column - area.x),
+                    false,
+                );
+                return None;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.input_dragging && has_input => {
+                let (row, col) = clamp_input_point(area, mouse.row, mouse.column);
+                self.input.set_cursor_at(row, col, true);
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.input_dragging => {
+                self.input_dragging = false;
+                if has_input {
+                    let (row, col) = clamp_input_point(area, mouse.row, mouse.column);
+                    self.input.set_cursor_at(row, col, true);
+                    if let Some(text) = self.input.selected_text().map(str::to_owned) {
+                        return Some(text);
+                    }
+                    self.input.clear_selection();
+                }
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.input_dragging = false;
+                self.input.clear_selection();
+            }
+            _ => {}
+        }
+        screen.mouse(mouse)
     }
 
     pub(super) fn copy_selection(&mut self, screen: &mut Screen, text: &str) -> Result<()> {
@@ -1347,6 +1419,8 @@ mod tests {
             displayed_through: 0,
             hidden_through: 0,
             input: InputLine::default(),
+            input_area: Rect::default(),
+            input_dragging: false,
             history: History::default(),
             completion: Completion::default(),
             add_picker: None,

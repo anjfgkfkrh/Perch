@@ -508,9 +508,15 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, area: Rect, mut line: Line<'_>)
     }
 }
 
-pub(super) fn draw_input(frame: &mut Frame<'_>, area: Rect, label: &str, input: &mut InputLine) {
+pub(super) fn draw_input(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    label: &str,
+    input: &mut InputLine,
+    selection: Color,
+) -> Rect {
     if area.width == 0 || area.height == 0 {
-        return;
+        return Rect::default();
     }
     let label = if label.width() < usize::from(area.width) {
         label
@@ -518,19 +524,41 @@ pub(super) fn draw_input(frame: &mut Frame<'_>, area: Rect, label: &str, input: 
         ""
     };
     let label_width = label.width() as u16;
+    let selected = input.selected_range();
     let rows = input.visible_rows(area.width - label_width, area.height);
     let indent = " ".repeat(usize::from(label_width));
+    let selected_style = WidgetStyle::default()
+        .fg(selection)
+        .add_modifier(Modifier::REVERSED);
     let lines: Vec<_> = rows
         .lines
         .iter()
+        .zip(&rows.ranges)
         .enumerate()
-        .map(|(index, text)| {
+        .map(|(index, (text, range))| {
             let prefix = if index + rows.first_row == 0 {
                 label
             } else {
                 &indent
             };
-            Line::from(format!("{prefix}{text}"))
+            let mut spans = vec![Span::raw(prefix.to_owned())];
+            if let Some(sel) = &selected
+                && sel.start < range.end
+                && range.start < sel.end
+            {
+                let start = sel.start.max(range.start) - range.start;
+                let end = sel.end.min(range.end) - range.start;
+                if start > 0 {
+                    spans.push(Span::raw(text[..start].to_owned()));
+                }
+                spans.push(Span::styled(text[start..end].to_owned(), selected_style));
+                if end < text.len() {
+                    spans.push(Span::raw(text[end..].to_owned()));
+                }
+            } else {
+                spans.push(Span::raw((*text).to_owned()));
+            }
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
@@ -538,6 +566,11 @@ pub(super) fn draw_input(frame: &mut Frame<'_>, area: Rect, label: &str, input: 
         area.x + label_width + rows.cursor_column,
         area.y + rows.cursor_row,
     ));
+    Rect {
+        x: area.x + label_width,
+        width: area.width - label_width,
+        ..area
+    }
 }
 
 pub(super) fn choice_line(selected: bool, color: Color) -> Line<'static> {
@@ -805,7 +838,7 @@ mod tests {
             .draw(|frame| {
                 let inner =
                     draw_input_box(frame, frame.area(), &Default::default(), Line::default());
-                draw_input(frame, inner, "> ", &mut input);
+                draw_input(frame, inner, "> ", &mut input, Theme::default().selection);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
