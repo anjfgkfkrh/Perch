@@ -29,8 +29,7 @@
 
 ### 1. 준비물
 
-- **Linux 터미널** (Ghostty 등 OSC 52를 지원하면 `/copy` 클립보드 복사도 동작합니다)
-- **[rustup](https://rustup.rs)** (필요한 Rust 툴체인은 `rust-toolchain.toml`에 따라 자동 설치됩니다)
+- **Linux 또는 macOS 터미널** (Ghostty 등 OSC 52를 지원하면 `/copy` 클립보드 복사도 동작합니다)
 - **사용할 AI의 CLI** (아래 중 **쓰고 싶은 AI만** 설치하고 로그인해 두면 됩니다)
 
 | 회사 | 서비스 | 명령어 | 로그인 확인 |
@@ -41,8 +40,34 @@
 
 ### 2. 설치
 
+#### 방법 A: 최신 릴리스 바이너리 받기 (권장)
+
+[최신 릴리스 페이지](https://github.com/anjfgkfkrh/Perch/releases/latest)에서 OS에 맞는 압축 파일을 받거나 아래 명령으로 바로 설치할 수 있습니다. (체크섬 검증용 `SHA256SUMS.txt` 함께 제공)
+
+**Linux (x86_64)**
+
 ```sh
-git clone <이 저장소> perch
+curl -fsSLO https://github.com/anjfgkfkrh/Perch/releases/latest/download/perch-linux-x86_64.tar.gz
+tar -xzf perch-linux-x86_64.tar.gz
+install -Dm755 perch-linux-x86_64/perch ~/.local/bin/perch
+```
+
+**macOS (Apple Silicon / arm64)**
+
+```sh
+curl -fsSLO https://github.com/anjfgkfkrh/Perch/releases/latest/download/perch-macos-arm64.tar.gz
+tar -xzf perch-macos-arm64.tar.gz
+mkdir -p ~/.local/bin && install -m 755 perch-macos-arm64/perch ~/.local/bin/perch
+```
+
+> `~/.local/bin`이 `PATH`에 없다면 셸 설정(`~/.bashrc`, `~/.zshrc` 등)에 `export PATH="$HOME/.local/bin:$PATH"`를 추가하세요. macOS에서 보안 경고가 뜨면 `xattr -d com.apple.quarantine ~/.local/bin/perch`를 실행하면 됩니다.
+
+#### 방법 B: 소스에서 직접 빌드
+
+[rustup](https://rustup.rs)이 설치되어 있으면 `rust-toolchain.toml`에 따라 필요한 Rust 툴체인이 자동으로 설치됩니다.
+
+```sh
+git clone https://github.com/anjfgkfkrh/Perch.git perch
 cd perch
 cargo install --path .     # ~/.cargo/bin/perch 로 설치
 ```
