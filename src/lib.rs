@@ -12,3 +12,4 @@ pub mod store;
 mod text;
 pub mod theme;
 pub mod ui;
+pub mod update;
