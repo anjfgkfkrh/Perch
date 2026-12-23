@@ -1,0 +1,369 @@
+use ratatui::style::Color;
+use ratatui::{
+    layout::Alignment,
+    style::Modifier,
+    text::{Line, Span},
+};
+use unicode_width::UnicodeWidthChar;
+
+use crate::markdown::LinkMark;
+
+type Point = (usize, usize);
+
+#[derive(Default)]
+pub(super) struct History {
+    lines: Vec<Line<'static>>,
+    links: Vec<LinkMark>,
+    tail: Vec<Line<'static>>,
+    tail_links: Vec<LinkMark>,
+    offset: usize,
+    unread: bool,
+    selection: Option<(Point, Point)>,
+}
+
+impl History {
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.lines.len() + self.tail.len()
+    }
+
+    pub(super) fn append(&mut self, lines: Vec<Line<'static>>, mut links: Vec<LinkMark>) {
+        for link in &mut links {
+            link.line += self.lines.len();
+        }
+        self.links.extend(links);
+        if self.offset != 0 && !lines.is_empty() {
+            self.offset += lines.len();
+            self.unread = true;
+        }
+        if let Some((start, end)) = &mut self.selection {
+            for point in [start, end] {
+                if point.0 >= self.lines.len() {
+                    point.0 += lines.len();
+                }
+            }
+        }
+        self.lines.extend(lines);
+    }
+
+    pub(super) fn replace(&mut self, lines: Vec<Line<'static>>, links: Vec<LinkMark>) {
+        self.lines = lines;
+        self.links = links;
+        self.selection = None;
+    }
+
+    pub(super) fn replace_tail(&mut self, lines: Vec<Line<'static>>, links: Vec<LinkMark>) {
+        if self.offset != 0 {
+            if lines.len() > self.tail.len() {
+                self.unread = true;
+            }
+            self.offset = (self.offset + lines.len()).saturating_sub(self.tail.len());
+            self.unread &= self.offset != 0;
+        }
+        self.tail = lines;
+        self.tail_links = links;
+        if self
+            .selection
+            .is_some_and(|(a, b)| a.0.max(b.0) >= self.len())
+        {
+            self.selection = None;
+        }
+    }
+
+    pub(super) fn clear_fixed(&mut self) {
+        self.replace(Vec::new(), Vec::new());
+        self.offset = 0;
+        self.unread = false;
+    }
+
+    fn line(&self, index: usize) -> &Line<'static> {
+        if index < self.lines.len() {
+            &self.lines[index]
+        } else {
+            &self.tail[index - self.lines.len()]
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub(super) fn resize(&mut self, height: usize) {
+        self.offset = self.offset.min(self.len().saturating_sub(height));
+        self.unread &= self.offset != 0;
+    }
+
+    pub(super) fn page(&mut self, up: bool, height: usize) {
+        self.scroll(up, height.saturating_sub(1), height);
+    }
+
+    pub(super) fn wheel(&mut self, up: bool, height: usize) {
+        self.scroll(up, 3, height);
+    }
+
+    pub(super) fn edge(&mut self, top: bool, height: usize) {
+        self.offset = if top { self.len() } else { 0 };
+        self.resize(height);
+    }
+
+    fn scroll(&mut self, up: bool, amount: usize, height: usize) {
+        let offset = self.offset.min(self.len().saturating_sub(height));
+        self.offset = if up {
+            offset.saturating_add(amount)
+        } else {
+            offset.saturating_sub(amount)
+        };
+        self.resize(height);
+    }
+
+    fn top(&self, height: usize) -> usize {
+        let max = self.len().saturating_sub(height);
+        max.saturating_sub(self.offset)
+    }
+
+    pub(super) fn visible(
+        &self,
+        height: usize,
+        width: usize,
+        selection: Color,
+    ) -> Vec<Line<'static>> {
+        let top = self.top(height);
+        let mut rows = (top..self.len().min(top + height))
+            .map(|index| {
+                let line = self.line(index);
+                let Some(columns) = self.selected_columns(index) else {
+                    return line.clone();
+                };
+                let mut column = alignment_offset(line, width);
+                let spans = line
+                    .spans
+                    .iter()
+                    .flat_map(|span| {
+                        span.content
+                            .chars()
+                            .map(|ch| {
+                                let selected = touches(&columns, &mut column, ch);
+                                let style = if selected {
+                                    span.style.fg(selection).add_modifier(Modifier::REVERSED)
+                                } else {
+                                    span.style
+                                };
+                                Span::styled(ch.to_string(), style)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let mut marked = line.clone();
+                marked.spans = spans;
+                marked
+            })
+            .collect::<Vec<_>>();
+        if self.unread
+            && self.offset != 0
+            && rows.len() == height
+            && let Some(last) = rows.last_mut()
+        {
+            *last = Line::raw("새 메시지 ↓");
+        }
+        rows
+    }
+
+    pub(super) fn visible_links(
+        &self,
+        height: usize,
+        width: usize,
+    ) -> impl Iterator<Item = (&LinkMark, usize, usize)> {
+        let top = self.top(height);
+        let end = top + height - usize::from(self.unread && self.offset != 0 && height > 0);
+        [(&self.links, 0), (&self.tail_links, self.lines.len())]
+            .into_iter()
+            .flat_map(move |(links, offset)| {
+                let start = links.partition_point(|link| link.line + offset < top);
+                links[start..]
+                    .iter()
+                    .take_while(move |link| link.line + offset < end)
+                    .map(move |link| {
+                        let index = link.line + offset;
+                        let column = alignment_offset(self.line(index), width) + link.column;
+                        (link, index - top, column)
+                    })
+            })
+    }
+
+    pub(super) fn select(&mut self, row: usize, column: usize, height: usize, start: bool) {
+        if row >= height || (self.unread && self.offset != 0 && row + 1 == height) {
+            return;
+        }
+        let index = self.top(height) + row;
+        if index >= self.len() {
+            return;
+        }
+        let point = (index, column);
+        if start {
+            self.selection = Some((point, point));
+        } else if let Some((_, end)) = &mut self.selection {
+            *end = point;
+        }
+    }
+
+    pub(super) fn finish_selection(&mut self, width: usize) -> Option<String> {
+        let (first, last) = self.selection.take()?;
+        if first == last {
+            // A click without a drag selects nothing and keeps the clipboard.
+            return None;
+        }
+        self.selection = Some((first, last));
+        let mut rows = Vec::new();
+        for index in first.min(last).0..=first.max(last).0 {
+            let line = self.line(index);
+            let columns = self.selected_columns(index).expect("selected row");
+            let mut column = alignment_offset(line, width);
+            let text: String = line
+                .spans
+                .iter()
+                .flat_map(|span| span.content.chars())
+                .filter(|&ch| touches(&columns, &mut column, ch))
+                .collect();
+            rows.push(text.trim_end().to_owned());
+        }
+        self.selection = None;
+        Some(rows.join("\n"))
+    }
+
+    fn selected_columns(&self, index: usize) -> Option<std::ops::RangeInclusive<usize>> {
+        let (a, b) = self.selection?;
+        let (first, last) = (a.min(b), a.max(b));
+        (first.0..=last.0).contains(&index).then(|| {
+            let start = if index == first.0 { first.1 } else { 0 };
+            let end = if index == last.0 { last.1 } else { usize::MAX };
+            start..=end
+        })
+    }
+}
+
+fn alignment_offset(line: &Line<'_>, width: usize) -> usize {
+    let spare = width.saturating_sub(line.width());
+    match line.alignment {
+        Some(Alignment::Center) => spare / 2,
+        Some(Alignment::Right) => spare,
+        _ => 0,
+    }
+}
+
+fn touches(columns: &std::ops::RangeInclusive<usize>, column: &mut usize, ch: char) -> bool {
+    let start = *column;
+    *column += ch.width().unwrap_or(0);
+    start <= *columns.end() && *column > *columns.start()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history() -> History {
+        let mut history = History::default();
+        history.append(
+            (0..20).map(|row| Line::raw(row.to_string())).collect(),
+            Vec::new(),
+        );
+        history
+    }
+
+    #[test]
+    fn scroll_keys_move_by_page() {
+        let mut history = history();
+        history.page(true, 6);
+        assert_eq!(history.top(6), 9);
+        history.page(false, 6);
+        assert_eq!(history.top(6), 14);
+        history.edge(true, 6);
+        assert_eq!(history.top(6), 0);
+        history.edge(false, 6);
+        assert_eq!(history.top(6), 14);
+    }
+
+    #[test]
+    fn wheel_scrolls_three_lines() {
+        let mut history = history();
+        history.wheel(true, 6);
+        assert_eq!(history.top(6), 11);
+        history.wheel(false, 6);
+        assert_eq!(history.top(6), 14);
+    }
+
+    #[test]
+    fn follows_at_bottom_and_holds_when_scrolled_up() {
+        let mut history = history();
+        history.append(vec![Line::raw("20")], Vec::new());
+        assert_eq!(history.top(6), 15);
+        history.page(true, 6);
+        history.append(vec![Line::raw("21")], Vec::new());
+        assert_eq!(history.top(6), 10);
+        assert_eq!(
+            history.visible(6, 20, crate::theme::Theme::default().selection)[5],
+            Line::raw("새 메시지 ↓")
+        );
+        history.edge(false, 6);
+        assert_eq!(
+            history.visible(6, 20, crate::theme::Theme::default().selection)[5],
+            Line::raw("21")
+        );
+    }
+
+    #[test]
+    fn scrolled_up_position_holds_while_tail_grows() {
+        let mut history = history();
+        history.replace_tail(vec![Line::raw("live")], Vec::new());
+        history.page(true, 6);
+        let top = history.top(6);
+        let selection = crate::theme::Theme::default().selection;
+        let before = history.visible(6, 20, selection);
+        history.replace_tail(
+            vec![
+                Line::raw("live"),
+                Line::raw("delta 1"),
+                Line::raw("delta 2"),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(history.top(6), top);
+        let after = history.visible(6, 20, selection);
+        assert_eq!(&after[..5], &before[..5]);
+        assert_eq!(after[5], Line::raw("새 메시지 ↓"));
+        history.replace_tail(vec![Line::raw("live")], Vec::new());
+        assert_eq!(history.top(6), top);
+        history.edge(false, 6);
+        history.replace_tail(vec![Line::raw("live"), Line::raw("new delta")], Vec::new());
+        assert_eq!(history.offset, 0);
+        assert_eq!(history.visible(6, 20, selection)[5], Line::raw("new delta"));
+    }
+
+    #[test]
+    fn selection_text_trims_and_joins_lines() {
+        let mut history = History::default();
+        history.replace(vec![Line::raw("가나   "), Line::raw("다라  ")], Vec::new());
+        history.select(0, 1, 4, true);
+        history.select(1, 2, 4, false);
+        assert!(
+            history.visible(4, 10, crate::theme::Theme::default().selection)[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(history.finish_selection(10).as_deref(), Some("가나\n다라"));
+    }
+
+    #[test]
+    fn click_without_drag_copies_nothing() {
+        let mut history = History::default();
+        history.replace(vec![Line::raw("가나"), Line::raw("다라")], Vec::new());
+        history.select(0, 1, 4, true);
+        history.select(0, 1, 4, false);
+        assert_eq!(history.finish_selection(10), None);
+        assert!(history.selection.is_none());
+    }
+}

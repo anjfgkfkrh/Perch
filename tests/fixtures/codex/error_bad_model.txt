@@ -1,0 +1,9 @@
+exit=1
+--- stdout
+{"type":"thread.started","thread_id":"01a2786f-d2df-73c1-a7dc-aa5f2918d692"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `no-such-model-xyz` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"error","message":"The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."}
+{"type":"turn.failed","error":{"message":"The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."}}
+--- stderr
+Reading additional input from stdin...

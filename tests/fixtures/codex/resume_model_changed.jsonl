@@ -1,0 +1,5 @@
+{"type": "thread.started", "thread_id": "01a2786e-d065-78c2-a047-ffdcabec1b3d"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": "This session was recorded with model `gpt-6-sol-mini` but is resuming with `gpt-6-luna`. Consider switching back to `gpt-6-sol-mini` as it may affect Codex performance."}}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "첫 메시지에서 “OK라고만 답해”라고 시켰어.", "phase": "final_answer"}}
+{"type": "turn.completed", "usage": {"input_tokens": 40353, "cached_input_tokens": 27683, "cache_write_input_tokens": 0, "output_tokens": 47, "reasoning_output_tokens": 0}}

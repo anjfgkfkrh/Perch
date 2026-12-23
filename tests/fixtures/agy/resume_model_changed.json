@@ -1,0 +1,1 @@
+{"conversation_id": "d5f50a99-9c31-4565-bf14-3a72693a62d0", "status": "SUCCESS", "response": "사과2\n", "duration_seconds": 147.209915509, "num_turns": 11, "usage": {"input_tokens": 52659, "output_tokens": 1242, "thinking_tokens": 773, "cache_read_tokens": 72455, "total_tokens": 53901}}

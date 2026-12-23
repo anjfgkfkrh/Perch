@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Perch
+Comment=Claude Code · Codex · Antigravity multi-AI terminal chat
+Exec=perch
+Icon=perch
+Terminal=true
+Categories=Development;Utility;ConsoleOnly;

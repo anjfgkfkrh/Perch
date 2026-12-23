@@ -1,0 +1,727 @@
+use ratatui::style::{Color, Modifier, Style as TextStyle};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use crate::config::{AI_BLOCK_WIDTH_RATIO, BLOCK_WIDTH_RATIO, short_model};
+use crate::markdown::{self, LinkMark};
+use crate::room::{Message, MessageKind, Room, ToolKind, ToolLine};
+use crate::theme::{Palette, Theme};
+use std::sync::Arc;
+
+use crate::settings::{Style, Tools};
+use crate::text::{ellipsize, wrap};
+
+pub fn render_message(
+    room: &Room,
+    msg: &Message,
+    style: Style,
+    term_width: u16,
+    tools: Tools,
+    theme: &Arc<Theme>,
+) -> Vec<Line<'static>> {
+    render_message_links(room, msg, style, term_width, tools, theme).0
+}
+
+pub fn render_message_links(
+    room: &Room,
+    msg: &Message,
+    style: Style,
+    term_width: u16,
+    tools: Tools,
+    theme: &Arc<Theme>,
+) -> (Vec<Line<'static>>, Vec<LinkMark>) {
+    let width = usize::from(term_width);
+    match &msg.kind {
+        MessageKind::User {
+            no,
+            targets,
+            tagged,
+        } => {
+            let recipients = user_recipients(room, targets, *tagged);
+            let header = format!("#U{no} 나{recipients}");
+            (
+                render_user(&header, &msg.body, style, term_width, theme),
+                Vec::new(),
+            )
+        }
+        MessageKind::Ai {
+            no,
+            from,
+            model,
+            forward_to,
+        } => {
+            let mut name = format!("#{no} {}", room.name_of(*from).unwrap_or("?"));
+            if !forward_to.is_empty() {
+                let targets = forward_to
+                    .iter()
+                    .map(|id| format!("@{}", room.name_of(*id).unwrap_or("?")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                name.push_str(" → ");
+                name.push_str(&targets);
+            }
+            render_ai(
+                AiBlock {
+                    from: *from,
+                    name: &name,
+                    model,
+                    body: &msg.body,
+                    traces: msg
+                        .tools
+                        .iter()
+                        .filter(|line| tools.shows(&line.kind))
+                        .map(|line| (line, false)),
+                    live: false,
+                },
+                style,
+                term_width,
+                theme,
+            )
+        }
+        MessageKind::System => {
+            let summary = msg.body.replace(['\r', '\n', '\t'], " ");
+            let line =
+                Line::styled(ellipsize(&summary, width), Theme::dim(theme.status)).centered();
+            (vec![line, Line::default()], Vec::new())
+        }
+    }
+}
+
+pub(crate) fn user_recipients(room: &Room, targets: &[u32], tagged: bool) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    let recipients = targets
+        .iter()
+        .map(|id| {
+            let name = room.name_of(*id).unwrap_or("?");
+            if tagged {
+                format!("@{name}")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if tagged {
+        format!(" → {recipients}")
+    } else {
+        format!(" → 전원 ({recipients})")
+    }
+}
+
+fn render_user(
+    header: &str,
+    body: &str,
+    style: Style,
+    term_width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = usize::from(term_width);
+    let max_width = ((f64::from(term_width) * BLOCK_WIDTH_RATIO) as usize)
+        .max(30)
+        .min(width);
+    let boxed = style == Style::Box && max_width >= 3;
+    let padding = if max_width >= 6 { 4 } else { 2 };
+    let (body_width, header_width) = if boxed {
+        (max_width - padding, max_width.saturating_sub(6))
+    } else {
+        (max_width, max_width)
+    };
+    let header = ellipsize(header, header_width);
+    let mut rows: Vec<_> = wrap(body, body_width).into_iter().map(Line::raw).collect();
+    let longest = rows.iter().map(Line::width).max().unwrap_or(0);
+    let border = TextStyle::default().fg(theme.user.header);
+    let block_width = if boxed {
+        let block_width = (longest + padding).max(header.width() + 6).min(max_width);
+        bordered(&header, &mut rows, block_width, padding, border, true);
+        block_width
+    } else {
+        let block_width = longest.max(header.width());
+        let header_indent = block_width - header.width();
+        rows.insert(0, Line::styled(header, border));
+        indent_rows(&mut rows[..1], header_indent);
+        block_width
+    };
+    indent_rows(&mut rows, width - block_width);
+    rows.push(Line::default());
+    rows
+}
+
+pub(crate) struct AiBlock<'a, T> {
+    pub from: u32,
+    pub name: &'a str,
+    pub model: &'a str,
+    pub body: &'a str,
+    pub traces: T,
+    pub live: bool,
+}
+
+pub(crate) fn render_ai<'a>(
+    block: AiBlock<'a, impl IntoIterator<Item = (&'a ToolLine, bool)>>,
+    style: Style,
+    term_width: u16,
+    theme: &Arc<Theme>,
+) -> (Vec<Line<'static>>, Vec<LinkMark>) {
+    let width = usize::from(term_width);
+    let block_width = ((f64::from(term_width) * AI_BLOCK_WIDTH_RATIO) as usize)
+        .min(width.saturating_sub(2))
+        .max(30)
+        .min(width);
+    let boxed = style == Style::Box && block_width >= 3;
+    let padding = if boxed {
+        if block_width >= 6 { 4 } else { 2 }
+    } else {
+        2.min(block_width.saturating_sub(1))
+    };
+    let inner = block_width - padding;
+    let color = participant_color(block.from, theme);
+    let title = TextStyle::default().fg(color);
+    let model = format!(" · {}", short_model(block.model));
+    let mut rows: Vec<_> = block
+        .traces
+        .into_iter()
+        .flat_map(|(line, running)| render_trace(line, running, inner, theme))
+        .collect();
+    let mut marks = Vec::new();
+    if !block.body.is_empty() {
+        let (body, mut body_marks) = markdown::render_links(
+            block.body,
+            inner,
+            &markdown::Theme {
+                base: TextStyle::default(),
+                accent: color,
+                colors: theme.clone(),
+            },
+        );
+        let inset = if boxed { padding / 2 } else { padding };
+        for mark in &mut body_marks {
+            mark.line += rows.len() + 1;
+            mark.column += inset;
+        }
+        rows.extend(body);
+        marks = body_marks;
+    }
+    if block.live {
+        rows.push(Line::styled(
+            ellipsize("답하는 중… (ESC 취소)", inner),
+            Theme::dim(theme.trace),
+        ));
+    }
+    if boxed {
+        let header = ellipsize(
+            &format!("{}{model}", block.name),
+            block_width.saturating_sub(6),
+        );
+        bordered(&header, &mut rows, block_width, padding, title, false);
+    } else {
+        let name = ellipsize(block.name, inner);
+        let model = ellipsize(&model, inner - name.width());
+        rows.insert(
+            0,
+            Line::from(vec![
+                Span::styled(name, title.add_modifier(Modifier::BOLD)),
+                Span::styled(model, Theme::dim(theme.status)),
+            ]),
+        );
+        indent_rows(&mut rows, padding);
+    }
+    rows.push(Line::default());
+    (rows, marks)
+}
+
+fn render_trace(line: &ToolLine, running: bool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut style = Theme::dim(theme.trace);
+    let (prefix, text) = match line.kind {
+        ToolKind::Tool => {
+            let mut text = line.text.clone();
+            if running {
+                text.push_str("  ⋯");
+            } else if let Some(result) = &line.result {
+                text.push_str("  ⎿ ");
+                text.push_str(result);
+            }
+            ("▸ ", text)
+        }
+        ToolKind::Thinking => {
+            style = style.add_modifier(Modifier::ITALIC);
+            ("생각: ", line.text.clone())
+        }
+        ToolKind::Commentary => ("", line.text.clone()),
+        ToolKind::Status => {
+            let text = format!("상태: {}", line.text.replace(['\r', '\n', '\t'], " "));
+            return vec![Line::styled(ellipsize(&text, width), style)];
+        }
+    };
+    let indent = prefix.width();
+    if !prefix.is_empty() && width < indent + 2 {
+        let mut rows = vec![Line::styled(ellipsize(prefix.trim_end(), width), style)];
+        rows.extend(
+            wrap(&text, width)
+                .into_iter()
+                .map(|row| Line::styled(row, style)),
+        );
+        return rows;
+    }
+    wrap(&text, width - indent)
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let prefix = if index == 0 {
+                prefix.to_owned()
+            } else {
+                " ".repeat(indent)
+            };
+            Line::styled(format!("{prefix}{row}"), style)
+        })
+        .collect()
+}
+
+fn ai_palette(from: u32, theme: &Theme) -> &Palette {
+    &theme.ai[from.saturating_sub(1) as usize % theme.ai.len()]
+}
+
+pub(crate) fn participant_color(from: u32, theme: &Theme) -> Color {
+    ai_palette(from, theme).header
+}
+
+fn bordered(
+    header: &str,
+    rows: &mut Vec<Line<'static>>,
+    width: usize,
+    padding: usize,
+    border: TextStyle,
+    right_align: bool,
+) {
+    let top = if width >= 7 && !header.is_empty() {
+        let bars = "─".repeat(width - header.width() - 5);
+        if right_align {
+            format!("┌{bars} {header} ─┐")
+        } else {
+            format!("┌─ {header} {bars}┐")
+        }
+    } else {
+        format!("┌{}┐", "─".repeat(width - 2))
+    };
+    let (left, right) = if padding == 4 {
+        ("│ ", " │")
+    } else {
+        ("│", "│")
+    };
+    let inner = width - padding;
+    for row in rows.iter_mut() {
+        let body_style = std::mem::take(&mut row.style);
+        for span in &mut row.spans {
+            span.style = body_style.patch(span.style);
+        }
+        let remaining = inner - row.width();
+        if remaining > 0 {
+            row.spans.push(Span::raw(" ".repeat(remaining)));
+        }
+        row.spans.insert(0, Span::styled(left, border));
+        row.spans.push(Span::styled(right, border));
+    }
+    rows.insert(0, Line::styled(top, border));
+    rows.push(Line::styled(format!("└{}┘", "─".repeat(width - 2)), border));
+}
+
+fn indent_rows(rows: &mut [Line<'static>], indent: usize) {
+    if indent > 0 {
+        let margin = Span::raw(" ".repeat(indent));
+        for row in rows {
+            row.spans.insert(0, margin.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Company;
+    use ratatui::layout::Alignment;
+
+    #[test]
+    fn tool_rows_show_label_and_optional_result() {
+        let theme = Theme::default();
+        let mut tool = ToolLine {
+            kind: ToolKind::Tool,
+            text: "Read(a.txt)".into(),
+            result: Some("2줄".into()),
+        };
+        let rows = render_trace(&tool, false, 40, &theme);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_string(), "▸ Read(a.txt)  ⎿ 2줄");
+        assert_eq!(rows[0].style, Theme::dim(theme.trace));
+        tool.result = None;
+        assert_eq!(
+            render_trace(&tool, false, 40, &theme)[0].to_string(),
+            "▸ Read(a.txt)"
+        );
+        assert_eq!(
+            render_trace(&tool, true, 40, &theme)[0].to_string(),
+            "▸ Read(a.txt)  ⋯"
+        );
+    }
+
+    #[test]
+    fn commentary_wraps_words_and_indents_continuation_rows() {
+        let commentary = ToolLine {
+            kind: ToolKind::Commentary,
+            text: "look at this file\nnext line".into(),
+            result: None,
+        };
+        let rows = render_trace(&commentary, false, 10, &Theme::default());
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["look at", "this file", "next line"]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.style.add_modifier.contains(Modifier::DIM))
+        );
+        let tool = ToolLine {
+            kind: ToolKind::Tool,
+            ..commentary
+        };
+        let rows = render_trace(&tool, false, 12, &Theme::default());
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["▸ look at", "  this file", "  next line"]
+        );
+    }
+
+    #[test]
+    fn tool_and_commentary_rows_fit_widths_zero_through_forty() {
+        for kind in [ToolKind::Tool, ToolKind::Commentary] {
+            let line = ToolLine {
+                kind,
+                text: "한글 👩‍🚀\nread a really long filename".into(),
+                result: Some("두 줄".into()),
+            };
+            for width in 0..=40 {
+                let rows = render_trace(&line, false, width, &Theme::default());
+                assert!(rows.iter().all(|row| row.width() <= width));
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_and_status_line_shapes() {
+        let theme = Theme::default();
+        let mut line = ToolLine {
+            kind: ToolKind::Thinking,
+            text: "검토 중\n다음 줄".into(),
+            result: None,
+        };
+        let thinking = render_trace(&line, false, 30, &theme);
+        assert_eq!(thinking[0].to_string(), "생각: 검토 중");
+        assert_eq!(thinking[1].to_string(), "      다음 줄");
+        assert!(thinking.iter().all(|row| {
+            row.style
+                .add_modifier
+                .contains(Modifier::DIM | Modifier::ITALIC)
+        }));
+        line.kind = ToolKind::Status;
+        let status = render_trace(&line, false, 15, &theme);
+        assert_eq!(status.len(), 1);
+        assert!(status[0].to_string().starts_with("상태: "));
+        assert!(status[0].to_string().ends_with('…'));
+        assert!(status[0].style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn tool_lines_render_inside_box() {
+        let room = room_with_tool();
+        let message = &room.messages[0];
+        let hidden = render_message(&room, message, Style::Box, 40, Tools::Off, &Arc::default());
+        let shown = render_message(&room, message, Style::Box, 40, Tools::On, &Arc::default());
+        assert_eq!(shown[0], hidden[0]);
+        assert!(shown[1].to_string().starts_with("│ ▸ Read(a.txt)"));
+        assert!(shown[1].to_string().ends_with(" │"));
+        assert_eq!(&shown[2..], &hidden[1..]);
+    }
+
+    fn room_with_tool() -> Room {
+        let mut room = Room::new("방");
+        let from = room.add_participant(Company::Anthropic, "opus", "high").id;
+        room.push_ai(from, "**답변**", vec![]);
+        room.messages[0].tools.push(ToolLine {
+            kind: ToolKind::Tool,
+            text: "Read(a.txt)".into(),
+            result: None,
+        });
+        room
+    }
+
+    #[test]
+    fn plain_ai_block_matches_preview() {
+        let room = room_with_tool();
+        let theme = Arc::new(Theme::default());
+        let rows = render_message(
+            &room,
+            &room.messages[0],
+            Style::Plain,
+            40,
+            Tools::On,
+            &theme,
+        );
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["  #1 claude · opus", "  ▸ Read(a.txt)", "  답변", ""]
+        );
+        assert_eq!(
+            rows[0].spans[1].style,
+            TextStyle::default()
+                .fg(theme.ai[0].header)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(rows[0].spans[2].style, Theme::dim(theme.status));
+        assert_eq!(rows[1].style, Theme::dim(theme.trace));
+    }
+
+    #[test]
+    fn parses_each_block_style() {
+        assert_eq!("box".parse::<Style>().unwrap(), Style::Box);
+        assert_eq!("plain".parse::<Style>().unwrap(), Style::Plain);
+        for invalid in ["a", "b", "c", "d"] {
+            assert!(invalid.parse::<Style>().is_err());
+        }
+    }
+
+    #[test]
+    fn user_header_shows_recipients() {
+        let mut room = Room::new("방");
+        let claude = room.add_participant(Company::Anthropic, "opus", "high").id;
+        let gpt = room.add_participant(Company::OpenAI, "gpt-6", "high").id;
+        for (targets, tagged, header) in [
+            (vec![claude, gpt], false, "#U1 나 → 전원 (claude, gpt)"),
+            (vec![gpt, claude], true, "#U2 나 → @gpt, @claude"),
+            (vec![], false, "#U3 나"),
+        ] {
+            room.push_user("질문", targets, tagged);
+            for style in [Style::Box, Style::Plain] {
+                let lines = render_message(
+                    &room,
+                    room.messages.last().unwrap(),
+                    style,
+                    80,
+                    Tools::On,
+                    &Arc::default(),
+                );
+                assert!(lines[0].to_string().contains(header), "{:?}", lines[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn user_block_shrinks_to_longest_line() {
+        let mut room = Room::new("방");
+        room.push_user("가나다라마바사\n짧음", vec![], false);
+        for style in [Style::Box, Style::Plain] {
+            let rows = render_message(
+                &room,
+                &room.messages[0],
+                style,
+                50,
+                Tools::Off,
+                &Arc::default(),
+            );
+            assert_eq!(rows[0].width(), 50);
+            let long = rows[1].to_string();
+            let short = rows[2].to_string();
+            let start = long.find("가나다라마바사").unwrap();
+            assert_eq!(short.find("짧음"), Some(start));
+            let right_border = if style == Style::Box { " │" } else { "" };
+            assert_eq!(
+                long[..start].width() + "가나다라마바사".width() + right_border.width(),
+                50
+            );
+            assert!(long.ends_with(&format!("가나다라마바사{right_border}")));
+            assert_eq!(rows.last().unwrap().width(), 0);
+        }
+    }
+
+    #[test]
+    fn ai_block_is_wider_than_user_block() {
+        let mut room = Room::new("방");
+        let id = room.add_participant(Company::Anthropic, "opus", "").id;
+        room.push_user("x".repeat(100), vec![id], false);
+        room.push_ai(id, "답변", vec![]);
+        for (width, ai_width, user_width) in [(100, 95, 80), (40, 38, 32), (20, 20, 20)] {
+            let user = render_message(
+                &room,
+                &room.messages[0],
+                Style::Box,
+                width,
+                Tools::Off,
+                &Arc::default(),
+            );
+            let ai = render_message(
+                &room,
+                &room.messages[1],
+                Style::Box,
+                width,
+                Tools::Off,
+                &Arc::default(),
+            );
+            assert_eq!(ai[1].width(), ai_width);
+            assert_eq!(user[1].width(), usize::from(width));
+            assert_eq!(
+                user[1].to_string().find('│'),
+                Some(usize::from(width) - user_width)
+            );
+        }
+    }
+
+    #[test]
+    fn headers_use_current_names_short_models_and_forwarding_direction() {
+        let mut room = Room::new("방");
+        let from = room
+            .add_participant(Company::Anthropic, "claude-opus-5-5", "high")
+            .id;
+        let to = room.add_participant(Company::OpenAI, "gpt-6", "medium").id;
+        let no = room.push_ai(from, "답변", vec![to]);
+        let msg = room.message_by_no(crate::room::MessageRef::Ai(no)).unwrap();
+        let initial = render_message(&room, msg, Style::Box, 80, Tools::Off, &Arc::default());
+        assert!(
+            initial[0]
+                .to_string()
+                .contains("┌─ #1 claude → @gpt · opus-5.5 ")
+        );
+
+        room.rename("claude", "발신").unwrap();
+        room.rename("gpt", "수신").unwrap();
+        room.kick("수신").unwrap();
+        let msg = room.message_by_no(crate::room::MessageRef::Ai(no)).unwrap();
+        for style in [Style::Box, Style::Plain] {
+            let lines = render_message(&room, msg, style, 80, Tools::Off, &Arc::default());
+            assert!(lines[0].to_string().contains("#1 발신 → @수신 · opus-5.5"));
+        }
+    }
+
+    #[test]
+    fn plain_wraps_users_and_system_lines_are_centered_and_dim() {
+        let mut room = Room::new("방");
+        let no = room.push_user("한글 abcdef", vec![], false);
+        room.push_system("아주 긴 시스템 알림");
+        let plain = render_message(
+            &room,
+            room.message_by_no(crate::room::MessageRef::User(no))
+                .unwrap(),
+            Style::Plain,
+            8,
+            Tools::Off,
+            &Arc::default(),
+        );
+        assert_eq!(plain[0].width(), 8);
+        assert_eq!(plain[1].to_string(), "  한글");
+        assert_eq!(plain[2].to_string(), "  abcdef");
+        assert_eq!(plain[3].width(), 0);
+
+        for style in [Style::Box, Style::Plain] {
+            let lines = render_message(
+                &room,
+                &room.messages[1],
+                style,
+                7,
+                Tools::Off,
+                &Arc::default(),
+            );
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].alignment, Some(Alignment::Center));
+            assert!(lines[0].style.add_modifier.contains(Modifier::DIM));
+            assert_eq!(lines[0].to_string(), "아주 …");
+        }
+    }
+
+    #[test]
+    fn narrow_terminals_keep_all_rows_within_width() {
+        let mut room = Room::new("방");
+        let id = room
+            .add_participant(Company::Anthropic, "claude-opus-5-5", "high")
+            .id;
+        let no = room.push_ai(id, "안녕 👩‍🚀\n반갑습니다", vec![]);
+        let message = room.message_by_no(crate::room::MessageRef::Ai(no)).unwrap();
+        for width in 0..=10 {
+            for style in [Style::Box, Style::Plain] {
+                let lines =
+                    render_message(&room, message, style, width, Tools::Off, &Arc::default());
+                assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            }
+        }
+    }
+
+    #[test]
+    fn styles_only_ai_bodies_in_every_shape() {
+        let mut room = Room::new("방");
+        let id = room.add_participant(Company::Anthropic, "opus", "high").id;
+        let body = "# 제목\n\n**답변**과 `code`";
+        let ai = room.push_ai(id, body, vec![]);
+        let user = room.push_user(body, vec![], false);
+        room.push_system(body);
+        let message = room.message_by_no(crate::room::MessageRef::Ai(ai)).unwrap();
+        for shape in [Style::Box, Style::Plain] {
+            let ai_rows = render_message(&room, message, shape, 50, Tools::Off, &Arc::default());
+            let heading = ai_rows[1]
+                .spans
+                .iter()
+                .find(|span| span.content == "제목")
+                .unwrap();
+            assert_eq!(heading.style.fg, Some(Theme::default().ai[0].header));
+            assert!(
+                heading
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED)
+            );
+            assert!(
+                ai_rows
+                    .iter()
+                    .any(|line| line.to_string().contains("답변과 code"))
+            );
+            let user_rows = render_message(
+                &room,
+                room.message_by_no(crate::room::MessageRef::User(user))
+                    .unwrap(),
+                shape,
+                50,
+                Tools::Off,
+                &Arc::default(),
+            );
+            assert!(
+                user_rows
+                    .iter()
+                    .any(|line| line.to_string().contains("**답변**과 `code`"))
+            );
+            let system_rows = render_message(
+                &room,
+                room.messages.last().unwrap(),
+                shape,
+                50,
+                Tools::Off,
+                &Arc::default(),
+            );
+            assert_eq!(system_rows[0].to_string(), "# 제목  **답변**과 `code`");
+        }
+        assert_eq!(message.body, body);
+    }
+
+    #[test]
+    fn mixed_markdown_fits_every_shape_at_widths_zero_through_forty() {
+        let mut room = Room::new("방");
+        let id = room.add_participant(Company::Anthropic, "opus", "high").id;
+        let body = "# 한글 👩‍🚀\n\n83. **긴 항목**\n    - 하위\n\n> > 인용 *이모지* 🛠️\n\n---\n\n```\n    한글\t👩‍🚀\n```";
+        let no = room.push_ai(id, body, vec![]);
+        let message = room.message_by_no(crate::room::MessageRef::Ai(no)).unwrap();
+        for width in 0..=40 {
+            for shape in [Style::Box, Style::Plain] {
+                let lines =
+                    render_message(&room, message, shape, width, Tools::Off, &Arc::default());
+                assert!(
+                    lines.iter().all(|line| line.width() <= usize::from(width)),
+                    "{shape:?} at {width}"
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
+  <!-- 횃대 (가로대 + 왼쪽 1/4 기둥, Gruvbox Gray) -->
+  <g fill="#928374">
+    <rect x="26" y="136" width="196" height="8"/>
+    <rect x="75" y="144" width="21" height="72"/>
+  </g>
+
+  <!-- 왼쪽 새 (Gruvbox Orange) -->
+  <g fill="#D65D0E">
+    <rect x="47" y="48" width="7" height="8"/>
+    <rect x="54" y="40" width="28" height="8"/>
+    <rect x="82" y="48" width="7" height="8"/>
+    <rect x="40" y="56" width="7" height="16"/>
+    <rect x="89" y="56" width="7" height="16"/>
+    <rect x="33" y="72" width="7" height="32"/>
+    <rect x="96" y="72" width="7" height="16"/>
+    <rect x="103" y="88" width="7" height="16"/>
+    <rect x="40" y="104" width="7" height="8"/>
+    <rect x="47" y="112" width="7" height="8"/>
+    <rect x="89" y="112" width="7" height="8"/>
+    <rect x="96" y="104" width="7" height="8"/>
+    <rect x="54" y="120" width="35" height="8"/>
+    <!-- 얇은 두 다리 -->
+    <rect x="61" y="128" width="4" height="8"/>
+    <rect x="78" y="128" width="4" height="8"/>
+    <circle cx="64.5" cy="64" r="2.8"/>
+    <circle cx="78.5" cy="64" r="2.8"/>
+  </g>
+  <path d="M55 91 L60 102 L83 102 L88 91" fill="none" stroke="#D65D0E" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M68 77 L75 77 L71.5 84.5 Z" fill="#D79921"/>
+
+  <!-- 오른쪽 새 (Gruvbox Blue, 몸을 살짝 튼 포즈) -->
+  <g fill="#458588">
+    <rect x="159" y="48" width="7" height="8"/>
+    <rect x="166" y="40" width="28" height="8"/>
+    <rect x="194" y="48" width="7" height="8"/>
+    <rect x="152" y="56" width="7" height="16"/>
+    <rect x="201" y="56" width="7" height="16"/>
+    <rect x="145" y="72" width="7" height="16"/>
+    <rect x="208" y="72" width="7" height="16"/>
+    <rect x="152" y="88" width="7" height="16"/>
+    <rect x="222" y="88" width="7" height="16"/>
+    <rect x="159" y="104" width="7" height="8"/>
+    <rect x="166" y="112" width="7" height="8"/>
+    <rect x="208" y="112" width="7" height="8"/>
+    <rect x="215" y="104" width="7" height="8"/>
+    <rect x="173" y="120" width="35" height="8"/>
+    <!-- 얇은 두 다리 -->
+    <rect x="180" y="128" width="4" height="8"/>
+    <rect x="197" y="128" width="4" height="8"/>
+    <circle cx="176.5" cy="64" r="2.8"/>
+    <circle cx="190.5" cy="64" r="2.8"/>
+  </g>
+  <path d="M174 91 L179 102 L202 102 L207 91" fill="none" stroke="#458588" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M180 77 L187 77 L183.5 84.5 Z" fill="#D79921"/>
+</svg>

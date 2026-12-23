@@ -1,0 +1,3 @@
+exit=1
+--- stderr
+[claude-code:unrecognized_model] {"model":"no-such-model-xyz","query_source":"sdk"}

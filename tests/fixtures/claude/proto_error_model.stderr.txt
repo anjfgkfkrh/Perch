@@ -1,0 +1,2 @@
+Warning: Advisor disabled — base model 'no-such-model' has no advisor rank in the model catalog. Switch to a public model alias (opus, sonnet, fable) or set CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1.
+[claude-code:unrecognized_model] {"model":"no-such-model","query_source":"sdk"}

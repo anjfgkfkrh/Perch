@@ -1,0 +1,1 @@
+{"conversation_id": "d5f50a99-9c31-4565-bf14-3a72693a62d0", "status": "SUCCESS", "response": "첫 메시지에서 \"OK\"라고만 답하라고 시키셨습니다.\n", "duration_seconds": 15.944309854, "num_turns": 2, "usage": {"input_tokens": 12743, "output_tokens": 125, "thinking_tokens": 106, "cache_read_tokens": 8108, "total_tokens": 12868}}

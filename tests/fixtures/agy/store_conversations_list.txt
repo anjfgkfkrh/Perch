@@ -1,0 +1,4 @@
+Saved conversations: N (total N MB)
+
+ID                                    SIZE      MODIFIED          STATUS  TITLE
+01e1b0e7-b1d2-4309-9db4-b614a98ae60b  640.0 KB  2026-12-16 16:37  idle    Lighthouse Story With Codeword
