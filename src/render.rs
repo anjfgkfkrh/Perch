@@ -191,11 +191,15 @@ fn render_user(
         .max(30)
         .min(width);
     let boxed = style == Style::Box && max_width >= 3;
-    let padding = if max_width >= 6 { 4 } else { 2 };
+    let padding = if boxed {
+        if max_width >= 6 { 4 } else { 2 }
+    } else {
+        2.min(max_width.saturating_sub(1))
+    };
     let (body_width, header_width) = if boxed {
         (max_width - padding, max_width.saturating_sub(6))
     } else {
-        (max_width, max_width)
+        (max_width - padding, max_width)
     };
     let header = ellipsize(header, header_width);
     let mut rows: Vec<_> = wrap(body, body_width).into_iter().map(Line::raw).collect();
@@ -211,6 +215,8 @@ fn render_user(
         bordered(&header_spans, &mut rows, block_width, padding, border, true);
         indent_rows(&mut rows, width - block_width);
     } else {
+        bar_rows(&mut rows, padding, border);
+        let longest = rows.iter().map(Line::width).max().unwrap_or(0);
         let block_width = longest.max(header.width());
         indent_rows(&mut rows, width - block_width);
         let rule = TextStyle::default()
@@ -822,8 +828,8 @@ mod tests {
             &Arc::default(),
         );
         assert_eq!(plain[0].width(), 8);
-        assert_eq!(plain[1].to_string(), "  한글");
-        assert_eq!(plain[2].to_string(), "  abcdef");
+        assert_eq!(plain[1].to_string(), "▌ 한글");
+        assert_eq!(plain[2].to_string(), "▌ abcdef");
         assert_eq!(plain[3].width(), 0);
 
         // Wider plain user header includes a full-width top rule.

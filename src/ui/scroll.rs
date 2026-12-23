@@ -196,12 +196,13 @@ impl History {
                     return line.clone();
                 };
                 let mut column = alignment_offset(line, width);
+                let gutter = gutter_end_index(line);
                 let spans = line
                     .spans
                     .iter()
                     .enumerate()
                     .flat_map(|(span_index, span)| {
-                        if span_index == 0 && is_plain_gutter(span) {
+                        if gutter.is_some_and(|end| span_index <= end) {
                             column += span.width();
                             return vec![span.clone()];
                         }
@@ -284,12 +285,13 @@ impl History {
             let line = self.line(index);
             let columns = self.selected_columns(index).expect("selected row");
             let mut column = alignment_offset(line, width);
+            let gutter = gutter_end_index(line);
             let text: String = line
                 .spans
                 .iter()
                 .enumerate()
                 .flat_map(|(span_index, span)| {
-                    if span_index == 0 && is_plain_gutter(span) {
+                    if gutter.is_some_and(|end| span_index <= end) {
                         column += span.width();
                         return Vec::new();
                     }
@@ -315,6 +317,13 @@ impl History {
             start..=end
         })
     }
+}
+
+fn gutter_end_index(line: &Line<'_>) -> Option<usize> {
+    line.spans
+        .iter()
+        .position(|span| !span.content.chars().all(|ch| ch == ' '))
+        .filter(|&index| is_plain_gutter(&line.spans[index]))
 }
 
 fn alignment_offset(line: &Line<'_>, width: usize) -> usize {
@@ -481,6 +490,25 @@ mod tests {
         history.select(1, 2, 10, true);
         history.select(1, 5, 10, false);
         assert_eq!(history.finish_selection(40).as_deref(), Some("첫째"));
+
+        // Plain user messages also exclude right-indent and `▌ ` gutter from copy.
+        let mut user_room = crate::room::Room::new("방");
+        user_room.push_user("사용자 질문\n둘째 줄", vec![], false);
+        let user_rows = crate::render::render_message(
+            &user_room,
+            &user_room.messages[0],
+            crate::settings::Style::Plain,
+            40,
+            crate::settings::Tools::Off,
+            &theme,
+        );
+        history.replace(user_rows, Vec::new());
+        history.select(1, 0, 10, true);
+        history.select(2, 39, 10, false);
+        assert_eq!(
+            history.finish_selection(40).as_deref(),
+            Some("사용자 질문\n둘째 줄")
+        );
     }
 
     #[test]
